@@ -1,6 +1,6 @@
 {
   "name": "oldgames",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "type": "module",
   "scripts": {
     "build": "esbuild src/index.jsx --jsx=transform --log-level=warning --outfile=src/index.tsx && rollup -c",

@@ -496,7 +496,7 @@ function App(){
  const [focusKey,setFocusKey]=useState(mem.focus[mem.tab]||"")
  const [autoKey,setAutoKey]=useState(mem.focus[mem.tab]||"*")
  const [art,Art]=useState({})
- const tabRef=useRef(null),searchWrap=useRef(null),sortRef=useRef(null),filterRef=useRef(null),inFlight=useRef(false),seq=useRef(0)
+ const tabRef=useRef(null),searchWrap=useRef(null),sortRef=useRef(null),filterRef=useRef(null),inFlight=useRef(false),seq=useRef(0),moreFocused=useRef(false)
  const mine=tab===1,fav=tab===4,downloads=tab===2,settings=tab===3,main=tab===0
  const browse=(main||mine||fav)&&!detail
  Object.assign(mem,{tab,rows,n,more,term,order,genre,only,errors})
@@ -525,6 +525,9 @@ function App(){
  if(token!==seq.current)return
  R(prev=>Array.from(new Map([...(i===1?[]:prev),...res.rows].map(x=>[x.key,x])).values()))
  N(i);More(res.more);Errors(res.errors);mem.loaded=true
+ // 0.10.1: курсор стояв на «Ще →» — нові плитки вставляються ПЕРЕД нею, і фокус «їхав» у кінець списку.
+ // Ставимо фокус на першу нову гру (нова плитка монтується з autoFocus)
+ if(i>1&&moreFocused.current){const k=(res.rows||[]).find(x=>!live.current.items.some(y=>y.key===x.key))?.key;if(k){setFocusKey(k);setAutoKey(k);mem.focus[mem.tab]=k}}
  }catch(e){if(token===seq.current)Fail(String(e).replace(/^Error: /,""))}
  finally{if(token===seq.current){Busy(false);inFlight.current=false}}
  }
@@ -638,7 +641,7 @@ function App(){
  <small className={fail?"err":""}>{fail||((idx+1)+" / "+items.length+(main&&more?" · ще є":"")+(errors>0?" · не відповіли: "+errors:"")+(busy?" · завантаження…":""))}</small></div>
  <Focusable className="strip" flow-children="row" key={tab} navEntryPreferPosition={PREFERRED_CHILD}>
  {items.map((r,i)=><Tile key={r.key} r={r} selected={current.key===r.key} auto={autoKey===r.key||(autoKey==="*"&&r===current)} badge={badge(r)} onFocusKey={onFocusKey} onOpen={onOpen} onMenu={onMenu}/>)}
- {main&&more&&<DialogButton className="tile" onClick={()=>search(n+1,term)}><span className="more">{busy?"…":"Ще →"}</span></DialogButton>}
+ {main&&more&&<DialogButton className="tile" onFocus={()=>{moreFocused.current=true;if(!busy)search(n+1,term)}} onBlur={()=>{moreFocused.current=false}} onClick={()=>search(n+1,term)}><span className="more">{busy?"…":"Ще →"}</span></DialogButton>}
  </Focusable></div></>
  }
 
