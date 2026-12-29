@@ -1,0 +1,30 @@
+<!-- Уривок вікітексту для тесту парсера. Дані: PCGamingWiki (CC BY-NC-SA), сторінка «The Simpsons: Hit & Run». -->
+{{Infobox game
+|cover        = The Simpsons Hit & Run cover.jpg
+|engines      =
+{{Infobox game/row/engine|Pure3D}}
+|release dates=
+{{Infobox game/row/date|Windows|November 11, 2003|ref=<ref>{{Refurl|url=http://pc.gamespy.com/|title=GameSpy|date=2026-09-17}}</ref>}}
+}}
+
+{{Video
+|widescreen resolution      = hackable
+|widescreen resolution notes= See [[#Widescreen resolution|Widescreen resolution]].
+|ultrawidescreen            = hackable
+|fov                        = hackable
+|windowed                   = true
+|borderless windowed        = hackable
+|vsync                      = false
+|60 fps                     = true
+|120 fps                    = true
+|120 fps notes              = No frame rate cap. See [[#Frame rate (FPS)|Frame rate (FPS)]].
+|hdr                        = false
+}}
+
+{{API
+|direct3d versions      = 8
+|direct3d notes         = <ref>{{Refcheck|user=AlphaYellow|date=2026-09-17|comment=Loads {{File|d3d8.dll}}.}}</ref>. For Direct3D 9, use [[#Lucas' Simpsons Hit & Run Mod Launcher|Lucas' Mod Launcher]] or [https://github.com/crosire/d3d8to9/releases d3d8to9].
+|directdraw versions    =
+|windows 32-bit exe     = true
+|windows 64-bit exe     = false
+}}

@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "updated": "2026-12-29",
+  "comment": "База перевірених фіксів OldGames. Кожен файл скачано й sha256 пораховано вручну. Завантаження лише з дозволених хостів (FIX_HOSTS у main.py). auto=true — ставиться одразу після встановлення гри.",
+  "library": {
+    "d3d8to9": {
+      "id": "d3d8to9",
+      "name": "d3d8to9 1.17.0 (Direct3D 8 → 9)",
+      "type": "dll_drop",
+      "desc": "Перекладає Direct3D 8 у Direct3D 9, який далі обробляє DXVK. Допомагає, якщо D3D8-гра чорна, мерехтить або вилітає.",
+      "url": "https://github.com/crosire/d3d8to9/releases/download/v1.17.0/d3d8.dll",
+      "sha256": "900b33cd1cca7b0eefbc5915c3a7c5561946d5e087a5825263a8990e4f3cd706",
+      "files": [{"to": "d3d8.dll"}],
+      "env": {"WINEDLLOVERRIDES": "d3d8=n,b"},
+      "source": "https://github.com/crosire/d3d8to9",
+      "license": "BSD-2-Clause",
+      "version": "1.17.0"
+    },
+    "dgvoodoo2-d3d8": {
+      "id": "dgvoodoo2-d3d8",
+      "name": "dgVoodoo2 2.87.8 (Direct3D 8)",
+      "type": "zip_extract",
+      "desc": "Обгортка dgVoodoo2 для Direct3D 8 (32-біт).",
+      "url": "https://github.com/dege-diosg/dgVoodoo2/releases/download/v2.87.8/dgVoodoo2_87_8.zip",
+      "sha256": "8f711a0cadd8d9b74a5092c2cc2805a07c5ace9940d5acd5e2eaf8007c979b9f",
+      "files": [{"from": "MS/x86/D3D8.dll", "to": "D3D8.dll"}, {"from": "dgVoodoo.conf", "to": "dgVoodoo.conf"}],
+      "env": {"WINEDLLOVERRIDES": "d3d8=n,b"},
+      "source": "https://github.com/dege-diosg/dgVoodoo2",
+      "license": "Freeware (dege)",
+      "version": "2.87.8"
+    },
+    "dgvoodoo2-ddraw": {
+      "id": "dgvoodoo2-ddraw",
+      "name": "dgVoodoo2 2.87.8 (DirectDraw / Direct3D 1–7)",
+      "type": "zip_extract",
+      "desc": "Обгортка dgVoodoo2 для старих DirectDraw/Direct3D 1–7 ігор (32-біт).",
+      "url": "https://github.com/dege-diosg/dgVoodoo2/releases/download/v2.87.8/dgVoodoo2_87_8.zip",
+      "sha256": "8f711a0cadd8d9b74a5092c2cc2805a07c5ace9940d5acd5e2eaf8007c979b9f",
+      "files": [{"from": "MS/x86/DDraw.dll", "to": "DDraw.dll"}, {"from": "MS/x86/D3DImm.dll", "to": "D3DImm.dll"}, {"from": "dgVoodoo.conf", "to": "dgVoodoo.conf"}],
+      "env": {"WINEDLLOVERRIDES": "ddraw=n,b;d3dimm=n,b"},
+      "source": "https://github.com/dege-diosg/dgVoodoo2",
+      "license": "Freeware (dege)",
+      "version": "2.87.8"
+    }
+  },
+  "games": [
+    {
+      "id": "simpsons-hit-and-run",
+      "keys": ["the-simpsons-hit-run-7bk"],
+      "titles": ["The Simpsons: Hit & Run", "The Simpsons Hit and Run", "Simpsons Hit & Run"],
+      "year": "2003",
+      "pcgw": "The Simpsons: Hit & Run",
+      "fixes": [
+        {
+          "id": "lml",
+          "name": "Lucas' Simpsons Hit & Run Mod Launcher 1.27.1",
+          "type": "zip_extract",
+          "auto": true,
+          "desc": "Виправляє зависання на першому екрані (повільне завантаження файлів на нових Windows і Wine), додає широкий екран і сучасні роздільності, Direct3D 9, обмежувач FPS. Гра запускається через лаунчер з аргументом -launch.",
+          "note": "Під час першого запуску лаунчер попросить вказати Simpsons.exe (торкніться екрана) і запропонує вхід у Donut Team — натисніть Skip. Далі гра стартує одразу.",
+          "url": "https://modbakery.donutteam.com/project-branch-version-files/download/6/46/529/580",
+          "sha256": "26a2a4e1246a88b9810bd13e13f0652510994ae12fa437ad5766171d182bebbc",
+          "dest": "Lucas Mod Launcher",
+          "files": "*",
+          "launch": {"exe": "Lucas Mod Launcher/Lucas Simpsons Hit & Run Mod Launcher.exe", "args": "-launch"},
+          "source": "https://modbakery.donutteam.com/projects/view/6",
+          "license": "Безкоштовно від Donut Team; завантажується з їхнього офіційного сервера",
+          "version": "1.27.1"
+        },
+        {
+          "use": "d3d8to9",
+          "auto": false,
+          "desc": "Альтернатива Mod Launcher для Direct3D 8 → 9 (PCGamingWiki). Лише якщо гра без лаунчера показує чорний екран або вилітає."
+        }
+      ],
+      "info": [
+        {"name": "Mod Launcher — інструкція", "url": "https://docs.donutteam.com/docs/LucasSimpsonsHitAndRunModLauncher/SetupGuide", "desc": "Офіційна інструкція Donut Team"}
+      ]
+    },
+    {
+      "id": "tmnt-2003",
+      "keys": ["teenage-mutant-ninja-turtles-r5b"],
+      "titles": ["Teenage Mutant Ninja Turtles"],
+      "year": "2003",
+      "pcgw": "Teenage Mutant Ninja Turtles (2003)",
+      "fixes": [],
+      "info": [
+        {"name": "Широкий екран (PCGamingWiki Community)", "url": "https://community.pcgamingwiki.com/files/file/1516-teenage-mutant-ninja-turtles/", "desc": "Файл доступний лише після входу на сайт — автоматичне завантаження неможливе."},
+        {"name": "TMNT 2003 Co-op (int3re)", "url": "https://github.com/int3re/TMNT-2003-COOP", "desc": "Сторонній лаунчер: мережевий кооп до 4 гравців і широкий екран (MIT). Змінює гру глибоко — встановлюйте вручну, якщо потрібно."}
+      ]
+    }
+  ]
+}

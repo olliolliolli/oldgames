@@ -211,11 +211,11 @@ class TaskTest(unittest.TestCase):
         self.assertEqual(sum(main.WEIGHTS.values()), 100)
         t.begin("download")
         t.set(pct=.5)
-        self.assertEqual(t.percent, 22)
+        self.assertEqual(t.percent, 21)
         t.begin("unpack")
         t.drop("disc", "install")
         t.set(pct=.5)
-        self.assertEqual(t.percent, int(100*(45+10)/70))
+        self.assertEqual(t.percent, int(100*(43+10)/70))
         before = t.percent
         t.begin("detect")
         self.assertGreaterEqual(t.percent, before)
@@ -224,7 +224,7 @@ class TaskTest(unittest.TestCase):
         t.finish()
         self.assertEqual(t.percent, 100)
         snap = t.snapshot()
-        self.assertEqual([s["id"] for s in snap["stages"]], ["download", "unpack", "detect", "steam"])
+        self.assertEqual([s["id"] for s in snap["stages"]], ["download", "unpack", "detect", "fixes", "steam"])
         self.assertTrue(all(s["state"] == "done" for s in snap["stages"]))
 
     def test_local_import_and_error(self):
@@ -374,6 +374,9 @@ class UninstallTest(Base):
             put(grid/f"42{suf}", b"x")
         put(grid/"43p.png", b"other")
         put(self.steam/"steamapps/shadercache/42/cache.bin", b"c")
+        put(self.steam/"steamapps/compatdata/42/pfx/user.reg", b"steam prefix")
+        put(self.steam/"userdata/1/config/shortcuts.vdf", vdf([(42, str(self.root/"play-tmnt")), (43, "/usr/bin/other")]))
+        main.write_marker(g, "tmnt")
         p = self.plugin({"tmnt": {"key": "tmnt", "title": "TMNT", "disk": "internal", "appid": 42}})
         plan = asyncio.run(p.uninstall_plan("tmnt"))
         self.assertGreater(plan["total"], 0)
@@ -389,6 +392,20 @@ class UninstallTest(Base):
         with zipfile.ZipFile(r["saves"]) as z:
             self.assertEqual(z.namelist(), ["prefix/pfx/drive_c/users/steamuser/Documents/TMNT/save1.dat"])
         self.assertNotIn("tmnt", json.loads((self.root/"library.json").read_text())["games"])
+        self.assertTrue(r["steam_owned"])
+        self.assertTrue((self.steam/"steamapps/compatdata/42/pfx/user.reg").exists(), "compatdata Steam не чіпаємо ніколи")
+
+
+def vdf(entries):
+    """Синтетичний бінарний shortcuts.vdf: [(appid, exe)]."""
+    out = b"\x00shortcuts\x00"
+    for i, (appid, exe) in enumerate(entries):
+        out += b"\x00"+str(i).encode()+b"\x00"
+        out += b"\x02appid\x00"+int(appid).to_bytes(4, "little")
+        out += b"\x01AppName\x00Game\x00"
+        out += b"\x01Exe\x00"+('"'+exe+'"').encode()+b"\x00"
+        out += b"\x08"
+    return out+b"\x08\x08"
 
 
 class FakeResponse(io.BytesIO):
@@ -512,8 +529,15 @@ class ImportTest(Base):
         p.job = p.task = None
         p.items = {"g": dict(key="g", title="G")}
         with mock.patch.object(main, "local", lambda: {x.name: x for x in self.dir.glob("*.zip")}),                 mock.patch.object(main, "drives", lambda: {"internal": root}), mock.patch.object(main, "ROOT", root), mock.patch.object(main, "DB", root/"library.json"):
-            with self.assertRaises(ValueError):
-                asyncio.run(p.install("g", "", "OldGames-0.8.0.zip", "", "internal"))
+            async def run():
+                await p.install("g", "", "OldGames-0.8.0.zip", "", "internal")
+                while p.job:
+                    await asyncio.sleep(.02)
+            asyncio.run(run())
+            self.assertIn("не схожий", p.task.error)
+            self.assertNotIn("g", p.db["games"])
+            self.assertFalse((root/"g").exists())
+            self.assertEqual([x for x in (root/".tmp").iterdir()], [], "тимчасова тека прибрана")
             listed = asyncio.run(p.local_archives("g"))
         self.assertEqual((listed["items"], listed["hidden"]), ([], 1))
         self.assertIsNone(p.job)

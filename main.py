@@ -1,4 +1,4 @@
-import ssl, asyncio, json, os, re, shutil, shlex, subprocess, sys, tempfile, zipfile, tarfile, time, threading, logging, hashlib, base64
+import ssl, asyncio, json, os, re, shutil, shlex, signal, stat, subprocess, sys, tempfile, zipfile, tarfile, time, threading, logging, hashlib, base64
 from datetime import datetime
 from pathlib import Path
 from html import unescape
@@ -19,7 +19,7 @@ def plugin_version(base=None):
     try:
         return json.loads((Path(base or Path(__file__).resolve().parent)/"package.json").read_text("utf8"))["version"]
     except Exception:
-        return "0.9.2"
+        return "0.10.0"
 
 
 VERSION = plugin_version()
@@ -93,13 +93,83 @@ def catalog(s):
     return list(out.values())
 
 
+# Лише Windows: інші платформи сайту (DOS, Mac, консолі) не показуються й не завантажуються.
+GAME_FILE_RE = re.compile(r"\.(zip|rar|7z|iso|exe|msi|cab)$|\.part\d+\.rar$|\.7z\.\d{3}$|\.r\d{2}$", re.I)
+PLATFORM_WORD = re.compile(r"\b(windows|win32|pc)\b", re.I)
+
+
+def _windows_sections(s):
+    return re.findall(r'<section class="game-platform" data-platform="windows"[^>]*>(.*?)</section>', s, re.S)
+
+
+def volume_part(name):
+    """(основа набору, номер частини) для багатотомних архівів (.part1.rar, .7z.001, .r00), інакше None."""
+    low = (name or "").lower()
+    m = re.fullmatch(r"(.+)\.part0*(\d+)\.rar", low)
+    if m:
+        return m[1]+".rar", int(m[2])
+    m = re.fullmatch(r"(.+\.7z)\.0*(\d+)", low)
+    if m:
+        return m[1], int(m[2])
+    m = re.fullmatch(r"(.+)\.r(\d{2})", low)
+    if m:
+        return m[1]+".rar", int(m[2])+2
+    return None
+
+
+def group_volumes(items):
+    """Частини одного архіву → один запис з parts; неповні набори — у broken (лише браузер)."""
+    sets, singles = {}, []
+    for it in items:
+        v = volume_part(it["name"])
+        if v:
+            sets.setdefault(v[0], []).append((v[1], it))
+        else:
+            singles.append(it)
+    win, broken = [], []
+    for it in singles:
+        low = it["name"].lower()
+        if low in sets and low.endswith(".rar"):
+            sets[low].append((1, it))  # схема .rar + .r00, .r01…: сам .rar — перша частина
+        else:
+            win.append(dict(it, display=it["name"], parts=[dict(uid=it["uid"], name=it["name"])]))
+    for base, parts in sets.items():
+        parts.sort(key=lambda x: x[0])
+        if [n for n, _ in parts] != list(range(1, len(parts)+1)):
+            broken += [[p["uid"], p["name"]] for _, p in parts]
+            continue
+        first = parts[0][1]
+        win.append(dict(uid=first["uid"], name=first["name"], size=first.get("size", ""), display=f"{first['name']} ({len(parts)} частин)",
+                        parts=[dict(uid=p["uid"], name=p["name"]) for _, p in parts]))
+    return win, broken
+
+
+def parse_page_files(s):
+    """Сторінка гри → win (файли гри будь-якого підтримуваного формату), docs (посібники/readme Windows), other (інші Windows-файли)."""
+    game, docs, other = [], [], []
+    for body in _windows_sections(s):
+        for cls, href, name, rest in re.findall(r'<li class="game-file (game-file-[\w-]+)">\s*<a class="game-file-link" href="([^"]+)"[^>]*>.*?game-file-name">([^<]+)</span>\s*</a>(.*?)</li>', body, re.S):
+            name = unescape(name).strip()
+            size = re.search(r'game-file-size">([^<]+)', rest)
+            m = re.fullmatch(r"https://oldgamesdownload\.com/file/([a-f0-9-]{36})/", href)
+            if cls == "game-file-file" and m and GAME_FILE_RE.search(name):
+                game.append(dict(uid=m[1], name=name, size=size[1].strip() if size else ""))
+            elif cls != "game-file-file" and re.fullmatch(r"https://oldgamesdownload\.com/[a-z]+/[\w%.-]+/", href):
+                docs.append([href, name])
+            elif m:
+                other.append([m[1], name])
+    extra = s.partition('game-platform-other')[2]
+    extra = extra[:extra.find("</details>")] if "</details>" in extra else ""
+    for href, name in re.findall(r'<a class="game-file-link" href="(https://oldgamesdownload\.com/manual/[\w%.-]+/)"[^>]*>.*?game-file-name">([^<]+)', extra, re.S):
+        name = unescape(name).strip()
+        if PLATFORM_WORD.search(name) and [href, name] not in docs:
+            docs.append([href, name])
+    win, broken = group_volumes(game)
+    return dict(win=win, docs=docs, other=other+broken)
+
+
 def files(s):
-    result = []
-    for part in re.findall(r'data-platform="windows"(.*?)</section>', s, re.S):
-        for uid, name in re.findall(r'game-file-link" href="https://oldgamesdownload.com/file/([a-f0-9-]+)/".*?game-file-name">([^<]+)', part, re.S):
-            if name.lower().endswith(".zip"):
-                result.append([uid, unescape(name)])
-    return result
+    return [[w["uid"], w["display"]] for w in parse_page_files(s)["win"]]
 
 
 def sources(uid):
@@ -200,8 +270,9 @@ def parse_release(data):
     asset = assets.get(UPDATE_ASSET)
     if not asset or not asset.get("browser_download_url"):
         raise ValueError(f"У релізі {latest} немає {UPDATE_ASSET}")
-    if urlsplit(asset["browser_download_url"]).hostname not in GH_HOSTS:
-        raise ValueError("Асет оновлення не на GitHub")
+    u = urlsplit(asset["browser_download_url"])
+    if u.scheme != "https" or u.hostname != "github.com" or not u.path.startswith(f"/{UPDATE_REPO}/releases/download/"):
+        raise ValueError("Асет оновлення не з репозиторію OldGames")
     digest = str(asset.get("digest") or "")
     sha = digest.split(":", 1)[1].lower() if digest.lower().startswith("sha256:") else ""
     if sha and not re.fullmatch(r"[0-9a-f]{64}", sha):
@@ -222,7 +293,9 @@ def check_release(current, get=gh_get):
         except Exception as e:
             log.warning("OldGames update sha256: %r", e)
     rel.pop("sha_url", None)
-    return dict(rel, current=current, newer=is_newer(rel["latest"], current))
+    newer = is_newer(rel["latest"], current)
+    blocked = "Реліз без SHA-256 — оновлення вимкнено з міркувань безпеки" if newer and not rel["sha256"] else ""
+    return dict(rel, current=current, newer=newer and not blocked, blocked=blocked)
 
 
 def parse_size(text):
@@ -262,11 +335,31 @@ def storage():
     return sorted([dict(data=k, path=str(v), label=("Внутрішній SSD" if k == "internal" else Path(k).name)+f" · {space(v)/GIB:.1f} ГіБ вільно", free=space(v)) for k, v in drives().items()], key=lambda d: -d["free"])
 
 
+def no_symlinks(path, stop_at):
+    """Жоден компонент шляху від path угору до stop_at (не включно) не є символьним посиланням."""
+    path, stop_at = Path(path), Path(stop_at)
+    cur = path
+    while cur != stop_at and cur.parent != cur:
+        try:
+            if stat.S_ISLNK(os.lstat(cur).st_mode):
+                raise ValueError(f"Шлях містить символьне посилання: {cur}")
+        except FileNotFoundError:
+            pass
+        cur = cur.parent
+    return path
+
+
 def drive(key):
     root = drives().get(key or "internal")
     if not root:
         raise ValueError("Підключіть вибраний носій")
+    no_symlinks(root, HOME if (key or "internal") == "internal" else Path(key))
     return root
+
+
+def plugin_dir(*parts):
+    """Тека всередині ROOT (saves, logs, cache…): без символьних посилань у шляху."""
+    return no_symlinks(plugin_path(*parts), HOME)
 
 
 def check_key(k):
@@ -275,14 +368,120 @@ def check_key(k):
     return k
 
 
-def game_dir(row, k):
-    """Тека гри, що належить OldGames: без симлінків, рівно на один рівень під коренем носія."""
+GAME_MARKER = ".oldgames-game.json"
+TMP_DIR = ".tmp"
+TMP_MARKER = ".oldgames-tmp"
+
+
+def owned(d, k):
+    m = Path(d)/GAME_MARKER
+    try:
+        return not m.is_symlink() and json.loads(m.read_text("utf8")).get("key") == k
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def write_marker(d, k):
+    (Path(d)/GAME_MARKER).write_text(json.dumps(dict(key=k, by="OldGames", created=int(time.time()))), "utf8")
+
+
+def game_dir(row, k, marker=True):
+    """Тека гри OldGames: корінь без symlink, тека — не symlink і не точка монтування, з маркером належності."""
     check_key(k)
-    root = Path(drive(row.get("disk", "internal"))).resolve()
-    d = root/k
-    if d.is_symlink() or not d.is_dir() or d.resolve().parent != root:
+    base = Path(drive(row.get("disk", "internal")))
+    root = base.resolve()
+    d = base/k
+    if d.is_symlink() or not d.is_dir() or d.resolve().parent != root or os.path.ismount(d):
         raise ValueError("Шлях не належить OldGames")
+    if marker and not owned(d, k):
+        raise ValueError("У теці гри немає маркера OldGames — плагін її не чіпатиме")
     return d
+
+
+def tmp_root(root):
+    """Власна тимчасова тека плагіна на носії (<носій>/Games/OldGames/.tmp)."""
+    d = Path(root)/TMP_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    if d.is_symlink():
+        raise ValueError("Тимчасова тека — символьне посилання")
+    return d
+
+
+def clean_tmp(root, age=3600, now=None):
+    """Прибирає лише власні тимчасові теки (з маркером OldGames), старші за годину."""
+    d = Path(root)/TMP_DIR
+    if not d.is_dir() or d.is_symlink():
+        return 0
+    n = 0
+    for p in d.iterdir():
+        if p.is_symlink() or not p.is_dir() or not (p/TMP_MARKER).is_file():
+            continue
+        if (now or time.time())-(p/TMP_MARKER).stat().st_mtime > age:
+            shutil.rmtree(p, ignore_errors=True)
+            n += 1
+    return n
+
+
+def read_vdf(data):
+    """Бінарний VDF Steam (shortcuts.vdf) → dict."""
+    pos = 0
+
+    def cstr():
+        nonlocal pos
+        end = data.index(b"\0", pos)
+        v = data[pos:end].decode("utf8", "replace")
+        pos = end+1
+        return v
+
+    def obj():
+        nonlocal pos
+        out = {}
+        while pos < len(data):
+            t = data[pos]
+            pos += 1
+            if t == 8:
+                return out
+            key = cstr()
+            if t == 0:
+                out[key] = obj()
+            elif t == 1:
+                out[key] = cstr()
+            elif t == 2:
+                out[key] = int.from_bytes(data[pos:pos+4], "little", signed=True)
+                pos += 4
+            elif t in (3, 4, 6):
+                pos += 4
+            elif t == 7:
+                out[key] = int.from_bytes(data[pos:pos+8], "little")
+                pos += 8
+            else:
+                raise ValueError("Невідомий тип VDF")
+        return out
+    return obj()
+
+
+def shortcut_owner(appid, k):
+    """Профіль Steam, у якому ярлик appid веде саме на ROOT/play-<key> (інакше None)."""
+    try:
+        appid = int(appid)
+    except (TypeError, ValueError):
+        return None
+    want = str(ROOT/f"play-{k}")
+    for vdf in (STEAM/"userdata").glob("*/config/shortcuts.vdf"):
+        try:
+            if vdf.is_symlink():
+                continue
+            data = read_vdf(vdf.read_bytes())
+        except (OSError, ValueError):
+            continue
+        for e in (data.get("shortcuts") or {}).values():
+            if not isinstance(e, dict):
+                continue
+            aid = next((v for kk, v in e.items() if kk.lower() == "appid" and isinstance(v, int)), None)
+            exe = next((v for kk, v in e.items() if kk.lower() == "exe" and isinstance(v, str)), "").strip().strip('"')
+            if aid is not None and (aid & 0xffffffff) == appid and exe == want:
+                return vdf.parent.parent
+    return None
 
 
 def mega_tool():
@@ -325,6 +524,200 @@ def pick_proton(wanted, default, available):
     return name, available[name], True
 
 
+def open_nofollow(path, flags=os.O_RDONLY, mode=0o600):
+    """Відкрити файл без слідування symlink і переконатися, що це звичайний файл (HIGH-02)."""
+    fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0), mode)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"Не звичайний файл: {path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    if os.name != "posix" and Path(path).is_symlink():   # Windows: O_NOFOLLOW немає
+        os.close(fd)
+        raise ValueError(f"Символьне посилання: {path}")
+    return fd
+
+
+def write_atomic(path, data):
+    """Атомарний запис через унікальний тимчасовий файл у тій самій теці; ціль-symlink не допускається."""
+    path = Path(path)
+    if path.is_symlink():
+        raise ValueError(f"Символьне посилання: {path}")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="."+path.name[:40]+".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+TOOL_TIMEOUT = 4*3600          # загальний тайм-аут розпакування архіватором
+TOOL_IDLE = 15*60              # без приросту даних
+LIST_TIMEOUT = 300             # читання списку вмісту
+LIST_LIMIT = 64*MIB            # обсяг виводу списку
+
+
+def limits_preexec(fsize=None, cpu=None, mem=None):
+    """RLIMIT для зовнішніх архіваторів (HIGH-04): розмір файлу, час CPU, віртуальна пам'ять."""
+    if os.name != "posix":
+        return None
+
+    def fn():
+        import resource
+        for lim, val in ((getattr(resource, "RLIMIT_FSIZE", None), fsize), (getattr(resource, "RLIMIT_CPU", None), cpu), (getattr(resource, "RLIMIT_AS", None), mem)):
+            if lim is not None and val:
+                try:
+                    resource.setrlimit(lim, (int(val), int(val)))
+                except (ValueError, OSError):
+                    pass
+        try:
+            os.nice(5)
+        except OSError:
+            pass
+    return fn
+
+
+class Watchdog(threading.Thread):
+    """Завершує групу процесів при тайм-ауті, скасуванні або відсутності прогресу (progress() → число)."""
+
+    def __init__(self, proc, timeout, stop=None, idle=None, progress=None, check=None):
+        super().__init__(daemon=True)
+        self.proc, self.deadline, self.stop, self.idle, self.progress, self.check = proc, time.monotonic()+timeout, stop, idle, progress, check
+        self.reason = None
+        self._done = threading.Event()
+
+    def run(self):
+        last, last_t = None, time.monotonic()
+        while not self._done.wait(1):
+            if self.proc.poll() is not None:
+                return
+            now = time.monotonic()
+            reason = None
+            if now > self.deadline:
+                reason = "перевищено час обробки архіву"
+            elif self.stop is not None and self.stop.is_set():
+                reason = "скасовано"
+            elif self.check is not None:
+                reason = self.check()
+            if not reason and self.progress is not None and self.idle:
+                try:
+                    cur = self.progress()
+                except OSError:
+                    cur = last
+                if cur != last:
+                    last, last_t = cur, now
+                elif now-last_t > self.idle:
+                    reason = "архіватор не робить прогресу"
+            if reason:
+                self.reason = reason
+                kill_group(self.proc)
+                return
+
+    def finish(self):
+        self._done.set()
+
+
+def run_capped(cmd, timeout=LIST_TIMEOUT, limit=LIST_LIMIT, merge=True):
+    """Вивід команди потоково з лімітом обсягу й загальним тайм-аутом (HIGH-04). Повертає (код, байти)."""
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge else subprocess.DEVNULL,
+                            env=clean_env(), start_new_session=True, preexec_fn=limits_preexec(cpu=timeout, mem=4*GIB))
+    dog = Watchdog(proc, timeout)
+    dog.start()
+    out = bytearray()
+    try:
+        while chunk := proc.stdout.read(65536):
+            out += chunk
+            if len(out) > limit:
+                kill_group(proc)
+                raise ValueError("Завеликий список вмісту архіву")
+        proc.wait(timeout=30)
+    finally:
+        dog.finish()
+        if proc.poll() is None:
+            kill_group(proc)
+        proc.stdout.close()
+    if dog.reason:
+        raise ValueError("Читання архіву: "+dog.reason)
+    return proc.returncode, bytes(out)
+
+
+LOCK_NAME = ".oldgames.lock"
+
+
+class GameLock:
+    """Міжпроцесне блокування гри (HIGH-06): oldgames-run.py тримає спільне на час гри/інсталятора,
+    бекенд — виключне на час видалення, фіксів і встановлення. На системах без fcntl — без блокування."""
+
+    def __init__(self, folder, exclusive=True):
+        self.path, self.exclusive, self.fd = Path(folder)/LOCK_NAME, exclusive, None
+
+    def acquire(self):
+        try:
+            import fcntl
+        except ImportError:
+            return self
+        fd = open_nofollow(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if self.exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            raise ValueError("Гра запущена або з нею вже виконується інша операція")
+        self.fd = fd
+        return self
+
+    def release(self):
+        if self.fd is not None:
+            try:
+                import fcntl
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            except (ImportError, OSError):
+                pass
+            os.close(self.fd)
+            self.fd = None
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *a):
+        self.release()
+        return False
+
+
+def installer_gate(folder, row):
+    """Єдина перевірка перед будь-яким запуском інсталятора (тихо, вручну, через скрипт Steam) — HIGH-05.
+    Архів з ~/Downloads: потрібне підтвердження SHA-256 архіву, а файл інсталятора не мав змінитися."""
+    rel = row.get("installer") or ""
+    if not rel or not valid_exe(folder, rel):
+        raise ValueError("Інсталятор не знайдено")
+    if row.get("source") == "local":
+        sha = (row.get("sha256_list") or [""])[0]
+        if not sha or row.get("installer_confirmed") != sha:
+            raise ValueError("Інсталятор з локального архіву не підтверджено в OldGames")
+        want = row.get("installer_sha256")
+        if not want or sha256_file(Path(folder).joinpath(*safe_name(rel))) != want:
+            raise ValueError("Файл інсталятора змінився після підтвердження — запуск скасовано")
+    return Path(folder).joinpath(*safe_name(rel))
+
+
+def kill_group(proc, wait=10):
+    """Завершити процес разом із нащадками (start_new_session=True): TERM, потім KILL."""
+    for sig in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
+        try:
+            os.killpg(proc.pid, sig) if hasattr(os, "killpg") else proc.kill()
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            proc.wait(timeout=wait)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
 def wineserver(proton):
     for sub in ("files/bin/wineserver", "dist/bin/wineserver"):
         p = Path(proton).parent/sub
@@ -364,6 +757,31 @@ def zip_inspect(path, title=""):
     return dict(name=path.name, size=sum(i.file_size for i in infos), games=games, plugin=plugin, match=match, ok=not reason, reason=reason)
 
 
+def copy_local(src, dst, task=None):
+    """Імпорт: відкрити один раз без слідування symlink, скопіювати в тимчасову теку і порахувати SHA-256 (HIGH-08)."""
+    if src is None:
+        raise ValueError("Архів не знайдено в ~/Downloads")
+    fd = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    h = hashlib.sha256()
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Це не звичайний файл")
+        if st.st_size+GIB > space(Path(dst).parent):
+            raise Stop("Недостатньо місця для копії архіву")
+        done = 0
+        with open(dst, "xb") as w:
+            while block := f.read(MIB):
+                if task is not None and task.stop.is_set():
+                    raise Stop("Скасовано")
+                h.update(block)
+                w.write(block)
+                done += len(block)
+                if task is not None:
+                    task.set(pct=None, status=f"Копіюю архів · {done/MIB:.0f} / {st.st_size/MIB:.0f} МіБ")
+    return h.hexdigest()
+
+
 def safe():
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         raise ValueError("Потрібен запуск Decky без root")
@@ -391,9 +809,9 @@ def clean_env():
 
 # ---------------------------------------------------------------- задача з етапами
 
-ORDER = ["download", "unpack", "disc", "install", "detect", "steam"]
-WEIGHTS = {"download": 45, "unpack": 20, "disc": 10, "install": 20, "detect": 3, "steam": 2}
-STAGE_NAMES = {"download": "Завантаження", "unpack": "Розпакування", "disc": "Читання ISO", "install": "Встановлення", "detect": "Пошук гри", "steam": "Додавання в Steam"}
+ORDER = ["download", "unpack", "disc", "install", "detect", "fixes", "steam"]
+WEIGHTS = {"download": 43, "unpack": 20, "disc": 10, "install": 20, "detect": 3, "fixes": 2, "steam": 2}
+STAGE_NAMES = {"download": "Завантаження", "unpack": "Розпакування", "disc": "Читання ISO", "install": "Встановлення", "detect": "Пошук гри", "fixes": "Фікси", "steam": "Додавання в Steam"}
 
 
 class Task:
@@ -414,6 +832,13 @@ class Task:
         self.stop = threading.Event()
         self.rev = 0
         self._best = 0
+        self.source = ""
+        self.sha256 = ""
+        self.part_index, self.part_count = 0, 1
+        self.paused_until = 0
+        self.resume = threading.Event()
+        self.row = None
+        self.created = None
 
     def begin(self, stage, status=""):
         if stage not in self.stages:
@@ -461,7 +886,8 @@ class Task:
         return dict(id=self.id, key=self.key, title=self.title, stage=self.stage, stage_name=STAGE_NAMES.get(self.stage, ""),
                     stages=[dict(id=s, name=STAGE_NAMES[s], weight=WEIGHTS[s], state="done" if (i < idx or (self.finished and not self.error)) else "active" if i == idx and not self.finished else "error" if i == idx and self.error else "wait") for i, s in enumerate(self.stages)],
                     stage_pct=None if self.stage_pct is None else round(self.stage_pct, 3), percent=self.percent, bytes=self.bytes, total=self.total,
-                    rate=round(self.rate, 2), status=self.status, error=self.error, warning=self.warning, finished=self.finished)
+                    rate=round(self.rate, 2), status=self.status, error=self.error, warning=self.warning, finished=self.finished,
+                    source=self.source, sha256=self.sha256, paused_until=int(self.paused_until or 0))
 
 
 def guard(task, path):
@@ -471,60 +897,430 @@ def guard(task, path):
         raise Stop("Мало місця. Виберіть інший диск.")
 
 
-def report(task, label, size, start, total=0):
-    rate = size/max(.1, time.monotonic()-start)/MIB
-    task.set(pct=min(.99, size/total) if total else None, status=f"{label} · {size/MIB:.1f} МіБ · {rate:.1f} МіБ/с", bytes=size, total=total, rate=rate)
+def report(task, label, size, start, total=0, base=0):
+    rate = max(0, size-base)/max(.1, time.monotonic()-start)/MIB
+    frac = min(.99, size/total) if total else 0
+    pn = max(1, task.part_count)
+    part = f" · частина {task.part_index+1}/{pn}" if pn > 1 else ""
+    task.set(pct=(task.part_index+frac)/pn if total else None, status=f"{label}{part} · {size/MIB:.1f} МіБ · {rate:.1f} МіБ/с", bytes=size, total=total, rate=rate)
 
 
 # ---------------------------------------------------------------- завантаження
 
-def transfer(label, url, src, task, estimate=0):
+# ---------------------------------------------------------------- MEGA: власний відновлюваний клієнт (замість megadl)
+import struct as _struct
+import ctypes as _ctypes
+import ctypes.util as _ctypes_util
+
+MEGA_API = "https://g.api.mega.co.nz/cs"
+MEGA_HOSTS = ("mega.co.nz", "mega.nz", "mega.io", "userstorage.mega.co.nz")
+MEGA_PAUSE = 45*60        # повтор після вичерпання квоти
+MEGA_BIG = int(4.5*GIB)   # більше — попередження «кілька заходів»
+PARTIAL_DIR = ".partial"
+
+
+class MegaQuota(Exception):
+    """Ліміт передачі MEGA (HTTP 509, -17 або обрив без даних)."""
+
+
+class MegaError(ValueError):
+    pass
+
+
+MEGA_CODES = {-2: "некоректний запит", -3: "сервер MEGA зайнятий", -4: "забагато запитів", -9: "файл не знайдено або видалено", -11: "доступ заборонено",
+              -16: "файл заблоковано", -17: "вичерпано ліміт передачі", -18: "MEGA тимчасово недоступна"}
+
+
+class AesLib:
+    """AES-128 через libcrypto (ctypes): CTR для розшифрування, CBC для MAC."""
+
+    def __init__(self):
+        names = [_ctypes_util.find_library("crypto"), "libcrypto.so.3", "libcrypto.so", "libcrypto-3-x64", "libcrypto-3", "libcrypto-1_1-x64"]
+        err = None
+        for n in names:
+            if not n:
+                continue
+            try:
+                self.lib = _ctypes.CDLL(n)
+                break
+            except OSError as e:
+                err = e
+        else:
+            raise OSError(f"libcrypto недоступна: {err}")
+        L = self.lib
+        L.EVP_CIPHER_CTX_new.restype = _ctypes.c_void_p
+        L.EVP_CIPHER_CTX_free.argtypes = [_ctypes.c_void_p]
+        L.EVP_aes_128_ctr.restype = _ctypes.c_void_p
+        L.EVP_aes_128_cbc.restype = _ctypes.c_void_p
+        L.EVP_EncryptInit_ex.argtypes = [_ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_char_p, _ctypes.c_char_p]
+        L.EVP_EncryptUpdate.argtypes = [_ctypes.c_void_p, _ctypes.c_char_p, _ctypes.POINTER(_ctypes.c_int), _ctypes.c_char_p, _ctypes.c_int]
+        L.EVP_CIPHER_CTX_set_padding.argtypes = [_ctypes.c_void_p, _ctypes.c_int]
+
+    def _run(self, cipher, key, iv, data):
+        L = self.lib
+        ctx = L.EVP_CIPHER_CTX_new()
+        if not ctx:
+            raise OSError("EVP_CIPHER_CTX_new")
+        try:
+            if L.EVP_EncryptInit_ex(ctx, cipher, None, key, iv) != 1:
+                raise OSError("EVP_EncryptInit_ex")
+            L.EVP_CIPHER_CTX_set_padding(ctx, 0)
+            out = _ctypes.create_string_buffer(len(data)+32)
+            n = _ctypes.c_int(0)
+            if L.EVP_EncryptUpdate(ctx, out, _ctypes.byref(n), data, len(data)) != 1:
+                raise OSError("EVP_EncryptUpdate")
+            return out.raw[:n.value]
+        finally:
+            L.EVP_CIPHER_CTX_free(ctx)
+
+    def ctr(self, key, iv, data):
+        return self._run(self.lib.EVP_aes_128_ctr(), key, iv, data)
+
+    def cbc(self, key, iv, data):
+        return self._run(self.lib.EVP_aes_128_cbc(), key, iv, data)
+
+
+class AesCli:
+    """Запасний варіант: /usr/bin/openssl enc (по процесу на виклик)."""
+
+    def __init__(self):
+        self.bin = shutil.which("openssl")
+        if not self.bin:
+            raise OSError("openssl не знайдено")
+
+    def _run(self, mode, key, iv, data):
+        res = subprocess.run([self.bin, "enc", "-"+mode, "-nopad", "-K", key.hex(), "-iv", iv.hex()], input=data, capture_output=True, timeout=120, env=clean_env())
+        if res.returncode:
+            raise OSError("openssl: "+res.stderr.decode("utf8", "replace")[:200])
+        return res.stdout
+
+    def ctr(self, key, iv, data):
+        return self._run("aes-128-ctr", key, iv, data)
+
+    def cbc(self, key, iv, data):
+        return self._run("aes-128-cbc", key, iv, data)
+
+
+_AES = []
+
+
+def aes_backend():
+    if not _AES:
+        for cls in (AesLib, AesCli):
+            try:
+                _AES.append(cls())
+                break
+            except OSError as e:
+                log.warning("OldGames AES %s: %s", cls.__name__, e)
+        else:
+            raise ValueError("Для MEGA потрібна libcrypto або openssl")
+    return _AES[0]
+
+
+def b64url(s):
+    s = s.replace("-", "+").replace("_", "/").replace(",", "")
+    return base64.b64decode(s+"="*(-len(s) % 4))
+
+
+def mega_link(url):
+    """https://mega.nz/file/<handle>#<key> → (handle, aes_key, nonce, meta_mac)."""
+    m = re.fullmatch(r"https://(?:www\.)?mega\.(?:nz|co\.nz)/file/([\w-]+)#([\w-]+)", url or "")
+    if not m:
+        raise MegaError("Непідтримуване посилання MEGA")
+    try:
+        raw = b64url(m[2])
+    except ValueError:
+        raw = b""
+    if len(raw) != 32:
+        raise MegaError("Некоректний ключ посилання MEGA")
+    w = _struct.unpack(">8I", raw)
+    key = _struct.pack(">4I", w[0] ^ w[4], w[1] ^ w[5], w[2] ^ w[6], w[3] ^ w[7])
+    return m[1], key, _struct.pack(">2I", w[4], w[5]), (w[6], w[7])
+
+
+def mega_chunks(size):
+    """Межі чанків MEGA: 128К, 256К … 1 МБ, далі по 1 МБ."""
+    out, pos, step = [], 0, 1
+    while pos < size:
+        n = min(step*131072 if step < 8 else 1048576, size-pos)
+        out.append((pos, n))
+        pos += n
+        step += 1
+    return out
+
+
+def mega_ctr_iv(nonce, offset):
+    if offset % 16:
+        raise ValueError("offset має бути кратним 16")
+    return nonce+_struct.pack(">Q", offset//16)
+
+
+def mega_chunk_mac(aes, key, nonce, plain):
+    pad = plain+b"\0"*(-len(plain) % 16)
+    return aes.cbc(key, nonce+nonce, pad)[-16:]
+
+
+def mega_file_mac(aes, key, macs):
+    if not macs:
+        return (0, 0)
+    last = aes.cbc(key, b"\0"*16, b"".join(macs))[-16:]
+    m = _struct.unpack(">4I", last)
+    return (m[0] ^ m[1], m[2] ^ m[3])
+
+
+def mega_api(cmd, seq=[0]):
+    seq[0] += 1
+    body = json.dumps([cmd]).encode()
+    req = Request(f"{MEGA_API}?id={int(time.time())}{seq[0]}", data=body, headers={"User-Agent": f"OldGames-Decky/{VERSION}", "Content-Type": "application/json"})
+    from urllib.error import HTTPError
+    try:
+        with build_opener(HTTPSHandler(context=tls_context())).open(req, timeout=30) as f:
+            data = json.loads(f.read(1000000).decode("utf8"))
+    except HTTPError as e:
+        if e.code == 509:
+            raise MegaQuota("HTTP 509")
+        raise
+    if isinstance(data, int):
+        data = [data]
+    res = data[0] if isinstance(data, list) and data else data
+    if isinstance(res, int) and res < 0:
+        if res == -17:
+            raise MegaQuota("-17")
+        raise MegaError("MEGA: "+MEGA_CODES.get(res, f"помилка {res}"))
+    if not isinstance(res, dict):
+        raise MegaError("MEGA: несподівана відповідь")
+    return res
+
+
+def partial_paths(root, key, handle):
+    d = Path(root)/PARTIAL_DIR
+    if d.is_symlink():
+        raise ValueError("Тека часткових завантажень — символьне посилання")
+    d.mkdir(parents=True, exist_ok=True)
+    no_symlinks(d, Path(root).parent)
+    check_key(key)
+    if not re.fullmatch(r"[\w-]{6,64}", handle):
+        raise MegaError("Некоректне посилання MEGA")
+    return d/f"{key}-{handle}.part", d/f"{key}-{handle}.json"
+
+
+class MegaRedirect(HTTPRedirectHandler):
+    def redirect_request(self, r, f, c, m, h, u):
+        p = urlsplit(u)
+        if p.scheme != "https" or not any(p.hostname == x or (p.hostname or "").endswith("."+x) for x in MEGA_HOSTS):
+            raise MegaError("MEGA переспрямувала на невідомий хост")
+        return super().redirect_request(r, f, c, m, h, u)
+
+
+def mega_verify_partial(fd, chunks, offset, saved, aes, akey, nonce):
+    """HIGH-03: перерахувати MAC уже записаної частини з фактичного вмісту файлу.
+    Повертає (перевірений offset, macs): з першого невідповідного чанку хвіст відкидається."""
+    macs = []
+    good = 0
+    for i, (cs, cl) in enumerate(chunks):
+        if cs+cl > offset:
+            break
+        os.lseek(fd, cs, os.SEEK_SET)
+        data = b""
+        while len(data) < cl:
+            piece = os.read(fd, cl-len(data))
+            if not piece:
+                break
+            data += piece
+        if len(data) != cl:
+            break
+        m = mega_chunk_mac(aes, akey, nonce, data)
+        if i < len(saved) and saved[i] != m:
+            break
+        macs.append(m)
+        good = cs+cl
+    return good, macs
+
+
+def mega_fetch(url, dst, task, key, root, api=mega_api, opener=None, aes=None):
+    """Завантажити й розшифрувати файл MEGA з продовженням: частковий файл <носій>/Games/OldGames/.partial/<key>-<handle>.part
+    + маніфест. Збій мережі — файл лишається; скасування — видаляється. При продовженні вже записане перевіряється за MAC."""
+    handle, akey, nonce, want_mac = mega_link(url)
+    aes = aes or aes_backend()
+    part, man = partial_paths(root, key, handle)
+    info = api({"a": "g", "g": 1, "ssl": 2, "p": handle})
+    size = int(info.get("s") or 0)
+    dl = info.get("g") or ""
+    p = urlsplit(dl)
+    if p.scheme != "https" or not any(p.hostname == h or (p.hostname or "").endswith("."+h) for h in MEGA_HOSTS):
+        raise MegaError("MEGA повернула невідому або незахищену адресу завантаження")
+    if size <= 0:
+        raise MegaError("MEGA: порожній файл")
+    if size+GIB > space(part.parent):
+        raise Stop("Недостатньо місця для архіву")
+    saved, offset = [], 0
+    try:
+        fdm = open_nofollow(man)
+        with os.fdopen(fdm, "rb") as f:
+            old = json.loads(f.read(4*MIB).decode("utf8"))
+        if old.get("handle") == handle and old.get("size") == size:
+            saved = [bytes.fromhex(x) for x in old.get("macs", [])]
+            offset = int(old.get("offset", 0))
+    except (OSError, ValueError, TypeError):
+        pass
+    chunks = mega_chunks(size)
+    starts = [c[0] for c in chunks]
+    fd = open_nofollow(part, os.O_RDWR | os.O_CREAT)   # HIGH-02: не йти за symlink, лише звичайний файл
+    macs = []
+    try:
+        if offset:
+            task.set(pct=None, status="MEGA · перевіряю вже завантажене…")
+            offset, macs = mega_verify_partial(fd, chunks, min(offset, os.fstat(fd).st_size), saved, aes, akey, nonce)
+        os.ftruncate(fd, offset)
+        task.total = size
+        started, base = time.monotonic(), offset
+
+        def save_state():
+            write_atomic(man, json.dumps(dict(handle=handle, size=size, offset=offset, macs=[x.hex() for x in macs])).encode())
+        try:
+            if offset < size:
+                req = Request(dl, headers={"User-Agent": f"OldGames-Decky/{VERSION}", "Range": f"bytes={offset}-"})
+                from urllib.error import HTTPError
+                try:
+                    resp = (opener or build_opener(MegaRedirect, HTTPSHandler(context=tls_context()))).open(req, timeout=60)
+                except HTTPError as e:
+                    if e.code in (509, 429):
+                        raise MegaQuota(f"HTTP {e.code}")
+                    raise
+                got_any = False
+                last_save = time.monotonic()
+                with resp:
+                    if offset:
+                        cr = str((getattr(resp, "headers", None) or {}).get("Content-Range", ""))
+                        if getattr(resp, "status", 206) != 206 or not cr.startswith(f"bytes {offset}-"):
+                            raise MegaError("MEGA не підтвердила продовження з потрібного місця")
+                    idx = starts.index(offset)
+                    buf = b""
+                    os.lseek(fd, offset, os.SEEK_SET)
+                    while idx < len(chunks):
+                        guard(task, part.parent)
+                        cstart, clen = chunks[idx]
+                        try:
+                            block = resp.read(min(MIB, clen-len(buf)))
+                        except OSError:
+                            block = b""
+                        if not block:
+                            if not got_any:
+                                raise MegaQuota("обрив без даних")
+                            raise ConnectionError("з’єднання з MEGA перервано")
+                        got_any = True
+                        buf += block
+                        if len(buf) < clen:
+                            continue
+                        plain = aes.ctr(akey, mega_ctr_iv(nonce, cstart), buf)
+                        macs.append(mega_chunk_mac(aes, akey, nonce, plain))
+                        os.write(fd, plain)
+                        offset = cstart+clen
+                        buf = b""
+                        idx += 1
+                        report(task, "MEGA", offset, started, size, base)
+                        if time.monotonic()-last_save > 2:
+                            os.fsync(fd)
+                            save_state()
+                            last_save = time.monotonic()
+            os.fsync(fd)
+            save_state()
+        except Stop:
+            raise
+        except BaseException:
+            try:
+                os.fsync(fd)
+                save_state()               # частковий файл НЕ видаляємо — продовжимо з цього місця
+            except (OSError, ValueError):
+                pass
+            raise
+    except Stop:
+        os.close(fd)
+        fd = None
+        part.unlink(missing_ok=True)   # «Скасувати» видаляє частковий файл
+        man.unlink(missing_ok=True)
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if mega_file_mac(aes, akey, macs) != tuple(want_mac) or len(macs) != len(chunks):
+        part.unlink(missing_ok=True)
+        man.unlink(missing_ok=True)
+        raise MegaError("Перевірка цілісності MEGA (MAC) не пройшла — файл пошкоджено, завантаження почнеться заново")
+    if part.is_symlink() or Path(dst).is_symlink():
+        raise ValueError("Небезпечний шлях завантаження")
+    os.replace(part, dst)
+    man.unlink(missing_ok=True)
+    return size
+
+
+def mega_ready():
+    try:
+        aes_backend()
+        return True
+    except ValueError:
+        return False
+
+
+def mega_with_pause(url, dst, task, key, root, fetch=None, pause=MEGA_PAUSE, retries=5):
+    """MEGA з автоматичними паузами на квоті та короткими повторами на обривах."""
+    fetch = fetch or mega_fetch
+    fails = 0
+    while True:
+        try:
+            return fetch(url, dst, task, key, root)
+        except MegaQuota as e:
+            fails = 0
+            task.paused_until = time.time()+pause
+            when = datetime.fromtimestamp(task.paused_until).strftime("%H:%M")
+            log.info("OldGames MEGA quota (%s), пауза до %s", e, when)
+            task.resume.clear()
+            task.set(pct=None, status=f"Пауза — ліміт MEGA 5 ГБ, продовжу автоматично ~о {when}", rate=0.0)
+            while time.time() < task.paused_until and not task.stop.is_set() and not task.resume.is_set():
+                task.stop.wait(5)
+            task.paused_until = 0
+            if task.stop.is_set():
+                _drop_partial(url, key, root)
+                raise Stop("Скасовано")
+            task.set(status="MEGA · продовжую…")
+        except (ConnectionError, TimeoutError, OSError) as e:
+            if isinstance(e, Stop):
+                raise
+            fails += 1
+            if fails > retries:
+                raise ValueError("з’єднання з MEGA постійно обривається — частковий файл збережено, спробуйте пізніше")
+            task.set(status=f"MEGA · обрив з’єднання, повтор {fails}/{retries}…")
+            task.stop.wait(min(60, 5*fails))
+            if task.stop.is_set():
+                _drop_partial(url, key, root)
+                raise Stop("Скасовано")
+
+
+def _drop_partial(url, key, root):
+    try:
+        handle = mega_link(url)[0]
+        for p in partial_paths(root, key, handle):
+            p.unlink(missing_ok=True)
+    except (ValueError, OSError):
+        pass
+
+
+def transfer(label, url, src, task, estimate=0, key="", root=None):
     start = time.monotonic()
     if label == "MEGA":
-        tool = mega_tool()
-        if not tool:
-            raise ValueError("потрібен megadl")
-        with tempfile.TemporaryDirectory(dir=src.parent) as tmp:
-            args = [tool, "--ignore-config-file", "--no-progress", "--path", tmp, url] if tool.endswith("megadl") else [tool, url, tmp]
-            with tempfile.TemporaryFile(dir=src.parent) as err:
-                p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, env=clean_env())
-                try:
-                    last = start
-                    prev = 0
-                    while p.poll() is None:
-                        guard(task, src.parent)
-                        try:
-                            size = sum(x.stat().st_blocks*512 for x in Path(tmp).iterdir() if x.is_file())
-                        except FileNotFoundError:
-                            continue
-                        if size != prev:
-                            last = time.monotonic()
-                        prev = size
-                        if time.monotonic()-last > 150:
-                            raise ValueError("сервер не передає дані")
-                        if time.monotonic()-start > 6*3600:
-                            raise ValueError("завантаження триває понад 6 годин")
-                        report(task, label, size, start, estimate)
-                        task.stop.wait(.5)
-                    if p.returncode:
-                        err.seek(0)
-                        text = err.read(6000).lower()
-                        if b'quota' in text or b'509' in text:
-                            raise ValueError("вичерпано ліміт MEGA")
-                        raise ValueError("файл недоступний або перервано з’єднання")
-                finally:
-                    if p.poll() is None:
-                        p.kill()
-                        p.wait()
-            paths = list(Path(tmp).iterdir())
-            if len(paths) != 1 or paths[0].is_symlink() or not paths[0].is_file():
-                raise ValueError("не отримано файл")
-            paths[0].rename(src)
+        mega_with_pause(url, src, task, key or task.key, root or src.parent)
         return
     if label == "MediaFire" and urlsplit(url).hostname in ("mediafire.com", "www.mediafire.com"):
-        match = re.search(r'href="(https://download[\w.-]*\.mediafire(?:usercontent)?\.com/[^"]+)"', page(url))
+        from urllib.error import HTTPError
+        try:
+            html = page(url)
+        except HTTPError as e:
+            if e.code in (403, 429, 503):
+                raise ValueError(MEDIAFIRE_CHECK)
+            raise
+        match = re.search(r'href="(https://download[\w.-]*\.mediafire(?:usercontent)?\.com/[^"]+)"', html)
         if not match:
-            raise ValueError("потрібна перевірка в браузері")
+            raise ValueError(MEDIAFIRE_CHECK)
         url = unescape(match[1])
     with fetch(url) as f, src.open("wb") as w:
         total = int(f.headers.get("Content-Length") or 0) or estimate
@@ -532,13 +1328,16 @@ def transfer(label, url, src, task, estimate=0):
             raise Stop("Недостатньо місця для архіву")
         while block := f.read(MIB):
             guard(task, src.parent)
-            if not w.tell() and not block.startswith(b"PK"):
-                raise ValueError("відповідь не ZIP")
+            if not w.tell():
+                check_head(block, src.name)
             w.write(block)
             report(task, label, w.tell(), start, total)
 
 
-def download(uid, src, task, preferred, estimate=0):
+MEDIAFIRE_CHECK = "MediaFire вимагає перевірку в браузері — завантажте файл у браузері й натисніть «Імпорт з файлу»"
+
+
+def download(uid, src, task, preferred, estimate=0, key="", root=None):
     errors = []
     for label, url in sorted(sources(uid), key=lambda x: x[0] != "MEGA"):
         if preferred and preferred != label:
@@ -546,19 +1345,21 @@ def download(uid, src, task, preferred, estimate=0):
         guard(task, src.parent)
         task.set(status=f"{label} · підключення…")
         try:
-            transfer(label, url, src, task, estimate)
-            if not zipfile.is_zipfile(src):
-                raise ValueError("некоректний ZIP")
-            return
+            transfer(label, url, src, task, estimate, key=key, root=root)
+            verify_download(src, src.name)
+            return label
         except Stop:
             raise
         except Exception as e:
             src.unlink(missing_ok=True)
             reason = str(e) if isinstance(e, ValueError) else str(getattr(e, "code", type(e).__name__))
             if reason == "403":
-                reason = "відкрийте в браузері для підтвердження"
-            errors.append(label+" — "+reason)
-    raise ValueError((" / ".join(errors) or "Джерело не підтримується")+". Доступний імпорт ZIP.")
+                reason = MEDIAFIRE_CHECK if label == "MediaFire" else "відкрийте в браузері для підтвердження"
+            if label == "MediaFire" and reason == MEDIAFIRE_CHECK:
+                errors.append(reason)
+            else:
+                errors.append(label+" — "+reason)
+    raise ValueError((" / ".join(errors) or "Джерело не підтримується")+". Доступний «Імпорт з файлу».")
 
 
 # ---------------------------------------------------------------- розпакування
@@ -581,7 +1382,11 @@ def extract_disc(image, dest, task, done=0, total=0):
     if not tar:
         raise ValueError("Для ISO потрібен bsdtar")
     dest.mkdir(exist_ok=True)
-    with subprocess.Popen([tar, "-cf", "-", "@"+str(image)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=clean_env()) as proc:
+    with subprocess.Popen([tar, "-cf", "-", "@"+str(image)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=clean_env(), start_new_session=True,
+                          preexec_fn=limits_preexec(cpu=TOOL_TIMEOUT)) as proc:
+        prog = {"done": done}
+        dog = Watchdog(proc, TOOL_TIMEOUT, task.stop, TOOL_IDLE, lambda: prog["done"])
+        dog.start()
         try:
             with tarfile.open(fileobj=proc.stdout, mode="r|") as stream:
                 count = 0
@@ -607,14 +1412,22 @@ def extract_disc(image, dest, task, done=0, total=0):
                                 raise Stop("Скасовано")
                             out.write(data)
                             done += len(data)
+                            prog["done"] = done
                             if total:
                                 task.set(pct=min(.99, done/total))
             proc.stdout.close()
-            if proc.wait(timeout=10) and not exes(dest):
-                raise ValueError("Не вдалося прочитати ISO")
+            if proc.wait(timeout=60):
+                raise ValueError("Не вдалося прочитати ISO повністю")
+        except (tarfile.TarError, OSError, ValueError):
+            if dog.reason:
+                raise ValueError("ISO: "+dog.reason)
+            raise
         finally:
+            dog.finish()
             if proc.poll() is None:
-                proc.kill()
+                kill_group(proc)
+    if dog.reason:
+        raise ValueError("ISO: "+dog.reason)
     return done
 
 
@@ -632,7 +1445,7 @@ def unpack(src, dest, task):
                 raise ValueError("Небезпечний шлях у ZIP")
             if not parts:
                 continue
-            key = "/".join(parts)
+            key = "/".join(parts).lower()
             if key in seen:
                 continue  # дублікат запису в ZIP
             seen.add(key)
@@ -652,6 +1465,196 @@ def unpack(src, dest, task):
                     out.write(data)
                     size += len(data)
                     task.set(pct=size/max(total, 1), bytes=size, total=total)
+    post_extract(dest, task)
+
+
+MAGIC = [((".zip",), b"PK"), ((".rar",), b"Rar!"), ((".7z", ".7z.001"), b"7z\xbc\xaf\x27\x1c"), ((".exe",), b"MZ"), ((".msi",), b"\xd0\xcf\x11\xe0"), ((".cab",), b"MSCF")]
+
+
+def expected_magic(name):
+    low = (name or "").lower()
+    v = volume_part(low)
+    if v:
+        if low.endswith(".rar") or re.search(r"\.r\d{2}$", low):
+            return b"Rar!"  # кожен том RAR має сигнатуру
+        return MAGIC[2][1] if v[1] == 1 else None
+    for exts, magic in MAGIC:
+        if low.endswith(exts):
+            return magic
+    return None
+
+
+def check_head(block, name):
+    head = block[:64].lstrip().lower()
+    if head.startswith((b"<!doctype", b"<html", b"<?xml", b"{")):
+        raise ValueError("сервер віддав сторінку замість файлу")
+    magic = expected_magic(name)
+    if magic and not block.startswith(magic):
+        raise ValueError("відповідь не схожа на "+(Path(name).suffix.lstrip(".").upper() or "файл гри"))
+
+
+def verify_download(path, name):
+    path = Path(path)
+    low = (name or path.name).lower()
+    if low.endswith(".zip") and not volume_part(low):
+        if not zipfile.is_zipfile(path):
+            raise ValueError("некоректний ZIP")
+        return
+    with open(path, "rb") as f:
+        head = f.read(64)
+        if low.endswith(".iso"):
+            f.seek(0x8001)
+            if f.read(5) not in (b"CD001", b"BEA01"):
+                raise ValueError("некоректний образ ISO")
+            return
+    check_head(head, low)
+
+
+def safe_file_name(name):
+    name = Path(str(name).replace("\\", "/")).name
+    name = re.sub(r"[^\w.()\[\] +-]", "_", name).strip(". ")
+    return name[:200] or "download.bin"
+
+
+def parse_7z_slt(text):
+    """Вивід `7z l -slt` → записи (шлях, розмір, тека, посилання). Блок самого архіву (з Type =) пропускається."""
+    blocks, cur = [], {}
+    for line in text.splitlines()+[""]:
+        line = line.rstrip("\r")
+        if not line.strip():
+            if "Path" in cur and "Type" not in cur:
+                blocks.append(cur)
+            cur = {}
+            continue
+        if " = " in line:
+            k, v = line.split(" = ", 1)
+            cur[k.strip()] = v
+        elif line.rstrip().endswith(" ="):
+            cur[line.rstrip()[:-2].strip()] = ""
+    out = []
+    for e in blocks:
+        attrs = e.get("Attributes", "")
+        link = bool(e.get("Symbolic Link") or e.get("Link") or e.get("Hard Link")) or bool(re.search(r"(^|[\s_-])l[rwxsStT-]{9}", attrs))
+        if re.search(r"(^|[\s_-])[bcps][rwxsStT-]{9}", attrs):
+            raise ValueError("Архів містить спеціальні файли — відмова")
+        out.append(dict(path=e["Path"], size=int(e.get("Size") or 0), dir=e.get("Folder") == "+" or attrs.startswith("D"), link=link))
+    return out
+
+
+def parse_bsdtar_tv(text):
+    """Вивід `bsdtar -tvf` → записи; посилання (l/h) позначаються."""
+    out = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        m = re.match(r"^([-dlbcpsh])[rwxsStT-]{9}\S*\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\d+\s+[\d:]+\s+(.+)$", line)
+        if not m:
+            raise ValueError("Не вдалося прочитати вміст архіву")
+        kind, size, name = m[1], int(m[2]), m[3]
+        if kind in "bcps":
+            raise ValueError("Архів містить спеціальні файли — відмова")
+        link = kind in "lh"
+        if link:
+            name = re.split(r" -> | link to ", name)[0]
+        out.append(dict(path=name, size=size, dir=kind == "d", link=link))
+    return out
+
+
+def check_listing(entries, free):
+    """Перевірка вмісту архіву ДО розпакування: шляхи, посилання, ліміти."""
+    if not entries:
+        raise ValueError("Архів порожній або не читається")
+    total = 0
+    for e in entries:
+        parts = safe_name(e["path"], "архіві")
+        if parts and parts[0].lower() == "prefix":
+            raise ValueError("Небезпечний шлях в архіві")
+        if e.get("link"):
+            raise ValueError("Архів містить символьні посилання — відмова")
+        total += max(0, int(e.get("size") or 0))
+    if len(entries) > 60000 or total > min(60*GIB, free-GIB):
+        raise ValueError(f"Для розпакування потрібно {total/GIB:.1f} ГіБ і 1 ГіБ запасу. Ліміт 60 ГіБ та 60000 файлів.")
+    return total
+
+
+SEVEN_PASS = "-pOLDGAMES"  # без запиту пароля: зашифрований архів просто не відкриється
+
+
+def archive_tool(src):
+    """Як читати архів: 7z (rar/7z/cab/iso, багатотомні) або bsdtar. Повертає (команда розпакування, записи)."""
+    seven = shutil.which("7z") or shutil.which("7zz") or shutil.which("7za")
+    tar = shutil.which("bsdtar")
+    multi = volume_part(src.name) is not None
+    if seven:
+        code, out = run_capped([seven, "l", "-slt", "-ba", SEVEN_PASS, str(src)])
+        text = out.decode("utf8", "replace")
+        if code == 0 and "Path = " in text:
+            return [seven, "x", "-y", "-bd", SEVEN_PASS, "-o"+"{dest}", str(src)], parse_7z_slt(text)
+        err = out.lower()
+        if b"password" in err or b"encrypted" in err:
+            raise ValueError("Архів захищено паролем")
+        if multi or not tar:
+            raise ValueError("Не вдалося прочитати архів")
+    if tar and not multi:
+        code, out = run_capped([tar, "-tvf", str(src)], merge=False)
+        if code:
+            raise ValueError("Не вдалося прочитати архів")
+        return [tar, "-xf", str(src), "-C", "{dest}", "--no-same-owner", "--no-same-permissions"], parse_bsdtar_tv(out.decode("utf8", "replace"))
+    raise ValueError("Для цього формату потрібен 7z" if multi else "Для цього формату потрібен 7z або bsdtar")
+
+
+def tool_extract(src, dest, task):
+    src, dest = Path(src), Path(dest)
+    cmd, entries = archive_tool(src)
+    total = check_listing(entries, space(dest))
+    biggest = max([int(e.get("size") or 0) for e in entries] or [0])
+    cmd = [x.replace("{dest}", str(dest)) for x in cmd]
+    cap = total+64*MIB
+    with tempfile.TemporaryFile(dir=dest.parent) as err:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, env=clean_env(), start_new_session=True,
+                                preexec_fn=limits_preexec(fsize=biggest+MIB, cpu=TOOL_TIMEOUT))
+        seen = {"size": 0}
+
+        def over():
+            if seen["size"] > cap:
+                return "розпаковано більше, ніж заявлено в архіві"
+            if space(dest) < GIB:
+                return "закінчується місце на носії"
+            return None
+        dog = Watchdog(proc, TOOL_TIMEOUT, task.stop, TOOL_IDLE, lambda: seen["size"], over)
+        dog.start()
+        try:
+            while proc.poll() is None:
+                size = seen["size"] = dir_size(dest)
+                task.set(pct=min(.99, size/max(total, 1)), status=f"Розпакування · {size/MIB:.0f} / {total/MIB:.0f} МіБ", bytes=size, total=total)
+                task.stop.wait(1)
+        finally:
+            dog.finish()
+            if proc.poll() is None:
+                kill_group(proc)
+        if task.stop.is_set():
+            raise Stop("Скасовано")
+        if dog.reason:
+            raise ValueError("Розпакування зупинено: "+dog.reason)
+        if dir_size(dest) > cap:
+            raise ValueError("Розпаковано більше, ніж заявлено в архіві")
+        if proc.returncode:
+            err.seek(0)
+            text = err.read(4000).lower()
+            raise ValueError("Архів захищено паролем" if b"password" in text else "Не вдалося розпакувати архів")
+    # підстраховка: посилання прибираємо, усе має лежати всередині dest
+    base = dest.resolve()
+    for root, dirs, names in os.walk(dest, followlinks=False):
+        for n in dirs+names:
+            p = Path(root)/n
+            if p.is_symlink():
+                p.unlink()
+            elif not p.resolve().is_relative_to(base):
+                raise ValueError("Небезпечний шлях в архіві")
+
+
+def post_extract(dest, task):
+    """ISO всередині архіву → Disc-N (ISO видаляється); перевірка, що є що запускати."""
     images = sorted(f for f in dest.rglob("*") if f.is_file() and not f.is_symlink() and f.suffix.lower() == ".iso")
     if images and not exes(dest):
         task.begin("disc", "Читання ISO…")
@@ -665,6 +1668,28 @@ def unpack(src, dest, task):
         task.drop("disc")
     if not exes(dest) and not any(p.suffix.lower() == ".msi" for p in dest.rglob("*")):
         raise ValueError("EXE не знайдено. Потрібна ручна інсталяція.")
+
+
+def unpack_any(src, dest, task, name=""):
+    """ZIP, RAR, 7z, CAB, багатотомні, ISO напряму, окремий EXE/MSI-інсталятор."""
+    src, dest = Path(src), Path(dest)
+    low = (name or src.name).lower()
+    if low.endswith((".exe", ".msi")) and not volume_part(low):
+        shutil.copyfile(src, dest/safe_file_name(name or src.name))
+        task.set(pct=1, status="Інсталятор без архіву")
+        task.drop("disc")
+        return
+    if low.endswith(".iso"):
+        task.begin("disc", "Читання ISO…")
+        task.drop("unpack")
+        extract_disc(src, dest/"Disc-1", task, 0, src.stat().st_size or 1)
+        post_extract(dest, task)
+        return
+    if zipfile.is_zipfile(src) and not volume_part(low):
+        unpack(src, dest, task)
+        return
+    tool_extract(src, dest, task)
+    post_extract(dest, task)
 
 
 def exes(folder):
@@ -1036,7 +2061,10 @@ def migrate_row(row, folder):
 
 # ---------------------------------------------------------------- параметри запуску
 
-BLOCKED_ENV = {"LD_PRELOAD", "LD_LIBRARY_PATH", "PATH", "HOME", "USER", "PYTHONPATH", "PYTHONHOME", "STEAM_COMPAT_DATA_PATH", "STEAM_COMPAT_CLIENT_INSTALL_PATH", "STEAM_COMPAT_INSTALL_PATH", "WINEPREFIX"}
+BLOCKED_ENV = {"LD_PRELOAD", "LD_LIBRARY_PATH", "PATH", "HOME", "USER", "PYTHONPATH", "PYTHONHOME", "STEAM_COMPAT_DATA_PATH", "STEAM_COMPAT_CLIENT_INSTALL_PATH", "STEAM_COMPAT_INSTALL_PATH",
+               "WINEPREFIX", "WINELOADER", "WINESERVER", "WINEDLLPATH", "WINEARCH", "PROTON_LOG_DIR"}
+# лише параметри Proton/Wine/DXVK/графіки (MEDIUM-03): решта змінних може змінити поведінку чужих програм
+ENV_ALLOWED = re.compile(r"^(PROTON_\w+|DXVK_\w+|VKD3D_\w+|WINE\w*|MESA_\w+|RADV_\w+|__GL_\w+|SDL_\w+|MANGOHUD\w*|ENABLE_VKBASALT|LC_ALL|LANG|TZ|PULSE_LATENCY_MSEC|STAGING_\w+)$")
 
 
 def parse_env(text):
@@ -1052,7 +2080,7 @@ def parse_env(text):
     out = {}
     for k, v in items:
         k, v = str(k).strip(), str(v)
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", k) or k in BLOCKED_ENV or k.startswith("LD_"):
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", k) or k in BLOCKED_ENV or k.startswith("LD_") or not ENV_ALLOWED.match(k):
             raise ValueError(f"Цю змінну не можна задати: {k}")
         if "\0" in v or len(v) > 500:
             raise ValueError(f"Некоректне значення {k}")
@@ -1111,11 +2139,19 @@ def run_main(argv):
     folder = game_dir(row, k)
     try:
         plan = launch_plan(db, k, folder, tools())
+        if plan["mode"] == "installer":
+            installer_gate(folder, row)
+        lock = GameLock(folder, exclusive=False).acquire()
     except ValueError as e:
         print("OldGames: помилка запуску:", e, flush=True)
         return 1
+    if lock.fd is not None:
+        os.set_inheritable(lock.fd, True)   # блокування тримає Proton і всі процеси гри
     if plan["fallback"]:
         print(f"OldGames: вибраний Proton недоступний, використовую {plan['proton']}", flush=True)
+    if (folder/"prefix").is_symlink() or (folder/"prefix/pfx").is_symlink():
+        print("OldGames: префікс Proton — символьне посилання, запуск скасовано", flush=True)
+        return 1
     (folder/"prefix").mkdir(exist_ok=True)
     os.chdir(plan["cwd"])
     os.environ.update(plan["env"])
@@ -1125,7 +2161,11 @@ def run_main(argv):
     code = subprocess.call(plan["argv"])
     ws = wineserver(plan["argv"][0])
     if ws:
-        subprocess.call([str(ws), "-w"], env=dict(os.environ, WINEPREFIX=str(folder/"prefix/pfx")))
+        try:
+            subprocess.call([str(ws), "-w"], env=dict(os.environ, WINEPREFIX=str(folder/"prefix/pfx")), timeout=600)
+        except subprocess.TimeoutExpired:
+            pass
+    lock.release()
     try:
         (ROOT/f".detect-{k}").write_text(str(int(time.time())))
     except OSError:
@@ -1174,6 +2214,16 @@ def game_running(folder):
             cmd = (p/"cmdline").read_bytes()
             if (folder+"/").encode() in cmd:
                 return True
+            try:
+                env = (p/"environ").read_bytes()
+            except OSError:
+                env = b""
+            for entry in env.split(b"\0"):
+                for var in (b"WINEPREFIX=", b"STEAM_COMPAT_DATA_PATH="):
+                    if entry.startswith(var):
+                        val = entry[len(var):].decode("utf8", "replace").rstrip("/")
+                        if val == folder or val.startswith(folder+"/"):
+                            return True
         except OSError:
             continue
     return False
@@ -1209,15 +2259,30 @@ def save_sources(folder):
 
 
 def backup_saves(folder, k):
+    """Копія збережень: тимчасовий файл → перевірка CRC і кількості → атомарне перейменування. ("", 0) — нічого не знайдено."""
     files_ = save_sources(folder)
     if not files_:
-        return ""
-    target = plugin_path("saves")/f"{k}-{datetime.now():%Y%m%d-%H%M%S}.zip"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
-        for p in files_:
-            z.write(p, str(p.relative_to(folder)).replace("\\", "/"))
-    return str(target)
+        return "", 0
+    d = plugin_dir("saves")
+    d.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=f".{k}-", suffix=".zip")
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            for p in files_:
+                z.write(p, str(p.relative_to(folder)).replace("\\", "/"))
+        with zipfile.ZipFile(tmp) as z:
+            if z.testzip() is not None or len(z.namelist()) != len(files_):
+                raise ValueError("Копія збережень пошкоджена — видалення скасовано")
+        stamp = f"{datetime.now():%Y%m%d-%H%M%S}"
+        target, n = d/f"{k}-{stamp}.zip", 1
+        while target.exists():
+            target, n = d/f"{k}-{stamp}-{n}.zip", n+1
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return str(target), len(files_)
 
 
 def removal_plan(row, k):
@@ -1238,18 +2303,617 @@ def removal_plan(row, k):
     add("Скрипт запуску", ROOT/f"play-{k}")
     add("Значок ярлика", ROOT/f"{k}-icon.png")
     add("Маркер пошуку гри", ROOT/f".detect-{k}")
-    if appid and str(appid).isdigit():
-        for grid in (STEAM/"userdata").glob("*/config/grid"):
+    try:
+        add("Резервні копії фіксів", plugin_dir("backups", k), "pdir")
+    except ValueError:
+        pass
+    # Steam: лише якщо AppID підтверджено як ярлик OldGames саме цієї гри (shortcuts.vdf → ROOT/play-<key>).
+    # compatdata не видаляємо ніколи — префікс OldGames лежить у теці гри.
+    user = shortcut_owner(appid, k) if appid else None
+    if user is not None:
+        grid = user/"config/grid"
+        if not grid.is_symlink():
             for suf in ("p.png", ".png", "_hero.png", "_logo.png", ".json", "p.jpg", ".jpg", "_hero.jpg", "_logo.jpg"):
-                add("Обкладинка Steam", grid/f"{appid}{suf}")
-        add("Кеш шейдерів", STEAM/"steamapps/shadercache"/str(appid), "dir")
-        add("Префікс Steam (compatdata ярлика)", STEAM/"steamapps/compatdata"/str(appid), "dir")
+                add("Обкладинка Steam", grid/f"{int(appid)}{suf}")
+        sc = STEAM/"steamapps/shadercache"
+        if not sc.is_symlink():
+            add("Кеш шейдерів", sc/str(int(appid)), "dir")
     return items
+
+
+# ---------------------------------------------------------------- фікси (база fixes.json) і довідка PCGamingWiki
+
+FIX_HOSTS = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com",
+             "modbakery.donutteam.com", "donut-team.nyc3.digitaloceanspaces.com")
+FIX_TYPES = {"dll_drop", "zip_extract", "ini_set", "env", "launch_exe"}
+FIX_LIMIT = 300*MIB
+BACKUP_DIR = ".oldgames_backup"
+
+
+def fixdb_path():
+    return Path(__file__).resolve().parent/"fixes.json"
+
+
+def load_fixdb(path=None):
+    try:
+        data = json.loads(Path(path or fixdb_path()).read_text("utf8"))
+    except (OSError, ValueError) as e:
+        log.warning("OldGames fixes.json: %r", e)
+        return {"library": {}, "games": []}
+    return data if isinstance(data, dict) else {"library": {}, "games": []}
+
+
+def norm_title(t):
+    return " ".join(re.sub(r"[^\w]+", " ", unescape(t or "").lower().replace("&", " and ")).split())
+
+
+def fix_problem(fix):
+    """Чому запис фіксу некоректний (None — усе гаразд). Завантаження — лише з перевірених хостів і з sha256."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", str(fix.get("id", ""))):
+        return "id"
+    if fix.get("type") not in FIX_TYPES:
+        return "type"
+    url = fix.get("url")
+    if url:
+        p = urlsplit(url)
+        if p.scheme != "https" or p.hostname not in FIX_HOSTS:
+            return "url"
+        if not re.fullmatch(r"[0-9a-f]{64}", str(fix.get("sha256", ""))):
+            return "sha256"
+    elif fix["type"] in ("dll_drop", "zip_extract"):
+        return "url"
+    return None
+
+
+def resolve_fix(fix, library):
+    if "use" in fix:
+        base = dict(library.get(fix["use"]) or {})
+        base.setdefault("id", fix["use"])
+        base.update({k: v for k, v in fix.items() if k != "use"})
+        return base
+    return dict(fix)
+
+
+def game_fixes(row, db):
+    """Запис бази для гри: за ключем каталогу або нормалізованою назвою (+ рік, якщо відомий)."""
+    key, title, year = row.get("key"), norm_title(row.get("title")), str(row.get("year") or "")
+    for g in db.get("games") or []:
+        titles = {norm_title(t) for t in g.get("titles") or []}
+        if key in (g.get("keys") or []) or (title and title in titles and (not year or not g.get("year") or str(g["year"]) == year)):
+            fixes = []
+            for f in g.get("fixes") or []:
+                f = resolve_fix(f, db.get("library") or {})
+                bad = fix_problem(f)
+                if bad:
+                    log.warning("OldGames fixes.json: %s/%s — некоректне поле %s", g.get("id"), f.get("id"), bad)
+                else:
+                    fixes.append(f)
+            return dict(entry=g, fixes=fixes, info=[i for i in g.get("info") or [] if str(i.get("url", "")).startswith("https://")])
+    return None
+
+
+class FixRedirect(HTTPRedirectHandler):
+    def redirect_request(self, r, f, c, m, h, u):
+        if urlsplit(u).scheme != "https" or urlsplit(u).hostname not in FIX_HOSTS:
+            raise ValueError("Фікс переспрямовано на невідомий хост")
+        return super().redirect_request(r, f, c, m, h, u)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with os.fdopen(open_nofollow(path), "rb") as f:
+        while block := f.read(MIB):
+            h.update(block)
+    return h.hexdigest()
+
+
+def fetch_fix_file(url, sha256, stop=None):
+    """Файл фіксу з дозволеного хоста; sha256 обов'язковий; кеш ROOT/cache/fixes/<sha256> (без symlink, унікальний tmp)."""
+    if urlsplit(url).scheme != "https" or urlsplit(url).hostname not in FIX_HOSTS:
+        raise ValueError("Джерело фіксу не дозволене")
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256 or ""):
+        raise ValueError("Для фіксу немає контрольної суми")
+    folder = plugin_dir("cache", "fixes")
+    folder.mkdir(parents=True, exist_ok=True)
+    plugin_dir("cache", "fixes")
+    cache = folder/sha256
+    if cache.is_symlink():
+        cache.unlink()
+    elif cache.is_file():
+        try:
+            if sha256_file(cache) == sha256:
+                return cache
+        except (OSError, ValueError):
+            pass
+    fd, tmp = tempfile.mkstemp(dir=cache.parent, prefix=".dl-", suffix=".tmp")
+    h = hashlib.sha256()
+    req = Request(url, headers={"User-Agent": f"OldGames-Decky/{VERSION} (github.com/olliolliolli/oldgames)"})
+    try:
+        with os.fdopen(fd, "wb") as w, build_opener(FixRedirect, HTTPSHandler(context=tls_context())).open(req, timeout=60) as f:
+            size = 0
+            while block := f.read(MIB):
+                if stop is not None and stop.is_set():
+                    raise Stop("Скасовано")
+                size += len(block)
+                if size > FIX_LIMIT:
+                    raise ValueError("Файл фіксу завеликий")
+                h.update(block)
+                w.write(block)
+        if h.hexdigest() != sha256:
+            raise ValueError("Контрольна сума файлу фіксу не збігається — завантаження відхилено")
+        os.replace(tmp, cache)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return cache
+
+
+def ini_update(path, section, key, value):
+    """Встановити (value=None — видалити) ключ у INI, зберігаючи решту файлу. Повертає старе значення або None."""
+    path = Path(path)
+    raw = path.read_bytes().decode("latin-1") if path.exists() else ""
+    nl = "\r\n" if "\r\n" in raw else "\n"
+    lines = raw.splitlines()
+    want = section.lower() if section else None
+    cur, old, idx, sec_line, sec_end = None, None, None, None, None
+    for i, line in enumerate(lines):
+        m = re.match(r"\s*\[(.+?)\]\s*$", line)
+        if m:
+            if want is not None and cur == want and sec_end is None:
+                sec_end = i
+            cur = m[1].strip().lower()
+            if cur == want:
+                sec_line = i
+            continue
+        if cur == want:
+            km = re.match(r"\s*([^=;#\[]+?)\s*=\s*(.*?)\s*$", line)
+            if km and km[1].lower() == key.lower():
+                idx, old = i, km[2]
+                break
+    if value is None:
+        if idx is not None:
+            del lines[idx]
+    elif idx is not None:
+        lines[idx] = f"{key}={value}"
+    elif want is None:
+        first = next((i for i, l in enumerate(lines) if re.match(r"\s*\[", l)), len(lines))
+        lines.insert(first, f"{key}={value}")
+    elif sec_line is None:
+        lines += ([""] if lines and lines[-1].strip() else []) + [f"[{section}]", f"{key}={value}"]
+    else:
+        lines.insert(sec_end if sec_end is not None else len(lines), f"{key}={value}")
+    path.write_bytes((nl.join(lines)+(nl if lines else "")).encode("latin-1", "replace"))
+    return old
+
+
+FIX_ZIP_LIMIT = 512*MIB      # MEDIUM-03: розпакований обсяг ZIP фіксу
+FIX_ZIP_ENTRIES = 10000
+
+
+def fix_backup_dir(key, fid):
+    """HIGH-01: бекапи фіксів — у теці плагіна ROOT/backups/<key>/<fix>/, не в теці гри."""
+    check_key(key)
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", fid or ""):
+        raise ValueError("Некоректний фікс")
+    return plugin_dir("backups", key, fid)
+
+
+def _fix_target(folder, base, sub):
+    """Ціль фіксу: всередині теки гри, жоден компонент від теки гри до цілі — не symlink."""
+    folder = Path(folder)
+    p = Path(base).joinpath(*safe_name(sub, "фіксі"))
+    try:
+        rel = p.relative_to(folder)
+    except ValueError:
+        raise ValueError("Фікс виходить за межі теки гри")
+    if not rel.parts:
+        raise ValueError("Фікс виходить за межі теки гри")
+    no_symlinks(p, folder)
+    if not p.resolve().is_relative_to(folder.resolve()):
+        raise ValueError("Фікс виходить за межі теки гри")
+    return p
+
+
+def _manifest_target(folder, rel):
+    """Шлях з маніфесту → ціль у теці гри з тими самими перевірками (маніфесту не довіряємо)."""
+    return _fix_target(folder, folder, rel)
+
+
+def _rel(folder, p):
+    return str(Path(p).relative_to(folder)).replace("\\", "/")
+
+
+def _write_file(dst, data):
+    fd = open_nofollow(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
+def _read_file(src, limit=FIX_LIMIT):
+    with os.fdopen(open_nofollow(src), "rb") as f:
+        data = f.read(limit+1)
+    if len(data) > limit:
+        raise ValueError("Файл завеликий")
+    return data
+
+
+def fix_apply(folder, row, fix, fetch=None, stop=None):
+    """Застосувати фікс: бекап і маніфест у ROOT/backups/<key>/<id>/ (оновлюється після кожного кроку); збій — повний відкат."""
+    folder = Path(folder)
+    fid = fix["id"]
+    bad = fix_problem(fix)
+    if bad:
+        raise ValueError(f"Некоректний запис фіксу ({bad})")
+    key = check_key(row.get("key", ""))
+    exe = row.get("exe") or ""
+    if not exe or not valid_exe(folder, exe):
+        raise ValueError("Файл запуску гри не визначено")
+    base = folder.joinpath(*safe_name(exe)).parent
+    bdir = fix_backup_dir(key, fid)
+    if bdir.exists() or bdir.is_symlink():
+        if (row.get("fixes") or {}).get(fid, {}).get("status") == "applied":
+            raise ValueError("Фікс уже застосовано")
+        shutil.rmtree(bdir, ignore_errors=True) if not bdir.is_symlink() else bdir.unlink()
+    m = dict(id=fid, key=key, name=fix.get("name", fid), type=fix["type"], ts=int(time.time()), complete=False,
+             added=[], replaced=[], dirs=[], ini=[], env={}, envtokens={}, launch=None)
+
+    def save_manifest():
+        write_atomic(bdir/"manifest.json", json.dumps(m, ensure_ascii=False, indent=1).encode("utf8"))
+
+    def put(dst, data):
+        if dst.is_symlink() or dst.is_dir():
+            raise ValueError("Фікс не може замінити посилання або теку")
+        r = _rel(folder, dst)
+        missing = []
+        d = dst.parent
+        while not d.exists() and d != folder:
+            missing.append(d)
+            d = d.parent
+        for d in reversed(missing):
+            d.mkdir()
+            m["dirs"].append(_rel(folder, d))
+        no_symlinks(dst, folder)
+        if dst.exists():
+            if r not in m["replaced"]:
+                keep = bdir.joinpath("files", *safe_name(r))
+                keep.parent.mkdir(parents=True, exist_ok=True)
+                _write_file(keep, _read_file(dst, 2*FIX_LIMIT))
+                m["replaced"].append(r)
+        elif r not in m["added"]:
+            m["added"].append(r)
+        save_manifest()                 # MEDIUM-04: маніфест до зміни файлу
+        _write_file(dst, data)
+    try:
+        bdir.mkdir(parents=True, exist_ok=True)
+        save_manifest()
+        blob = (fetch or fetch_fix_file)(fix["url"], fix["sha256"], stop) if fix.get("url") else None
+        dest = fix.get("dest") or "."
+        if fix["type"] == "dll_drop":
+            data = _read_file(blob)
+            for f in fix.get("files") or [{"to": Path(urlsplit(fix["url"]).path).name}]:
+                put(_fix_target(folder, base, dest+"/"+f["to"]), data)
+        elif fix["type"] == "zip_extract":
+            with zipfile.ZipFile(blob) as z:
+                infos = z.infolist()
+                if len(infos) > FIX_ZIP_ENTRIES or sum(i.file_size for i in infos) > FIX_ZIP_LIMIT:
+                    raise ValueError("Архів фіксу завеликий")
+                mapping = fix.get("files") or "*"
+                for info in infos:
+                    if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                        raise ValueError("Архів фіксу містить символьні посилання")
+                    parts = safe_name(info.filename, "архіві фіксу")
+                    if not parts or info.is_dir():
+                        continue
+                    name = "/".join(parts)
+                    if mapping == "*":
+                        to = dest+"/"+name
+                    else:
+                        hit = next((x for x in mapping if x["from"].replace("\\", "/").lower() == name.lower()), None)
+                        if not hit:
+                            continue
+                        to = dest+"/"+hit["to"]
+                    with z.open(info) as zf:
+                        data = zf.read(FIX_LIMIT+1)
+                    if len(data) > FIX_LIMIT:
+                        raise ValueError("Файл в архіві фіксу завеликий")
+                    put(_fix_target(folder, base, to), data)
+                if mapping != "*":
+                    have = {"/".join(safe_name(i.filename)).lower() for i in infos if not i.is_dir()}
+                    lost = [x["from"] for x in mapping if x["from"].replace("\\", "/").lower() not in have]
+                    if lost:
+                        raise ValueError("В архіві фіксу немає: "+", ".join(lost))
+        for item in fix.get("ini") or []:
+            p = _fix_target(folder, base, item["file"])
+            if not p.is_file() and not item.get("create"):
+                raise ValueError(f"Немає файлу налаштувань {item['file']}")
+            m["ini"].append(dict(file=_rel(folder, p), section=item.get("section"), key=item["key"], old=None, pending=True))
+            save_manifest()
+            m["ini"][-1]["old"] = ini_update(p, item.get("section"), item["key"], str(item["value"]))
+            m["ini"][-1].pop("pending")
+            save_manifest()
+        env_add = parse_env(fix.get("env") or {})
+        if env_add:
+            launch = row.setdefault("launch", {})
+            env = dict(launch.get("env") or {})
+            for k, v in env_add.items():
+                if k == "WINEDLLOVERRIDES":
+                    have = [t for t in env.get(k, "").split(";") if t]
+                    new = [t for t in v.split(";") if t and t not in have]
+                    env[k] = ";".join(have+new)
+                    m["envtokens"][k] = new
+                else:
+                    m["env"][k] = env.get(k)
+                    env[k] = v
+            launch["env"] = parse_env(env)
+        if fix.get("launch"):
+            target = _fix_target(folder, base, fix["launch"]["exe"])
+            if not target.is_file():
+                raise ValueError("Файл запуску фіксу не знайдено")
+            launch = row.setdefault("launch", {})
+            parse_args(fix["launch"].get("args", ""))
+            m["launch"] = dict(exe=row.get("exe", ""), args=launch.get("args", ""), new=_rel(folder, target))
+            row["exe"] = _rel(folder, target)
+            launch["args"] = fix["launch"].get("args", "")
+        m["complete"] = True
+        save_manifest()
+    except BaseException:
+        _fix_undo(folder, row, m, bdir)
+        shutil.rmtree(bdir, ignore_errors=True)
+        raise
+    row.setdefault("fixes", {})[fid] = dict(status="applied", name=m["name"], ts=m["ts"])
+    return m
+
+
+def _fix_undo(folder, row, m, bdir):
+    """Відкат за маніфестом: кожен шлях перевіряється заново (у межах гри, без symlink); копії — лише з bdir плагіна."""
+    folder = Path(folder)
+    lt = m.get("launch")
+    launch = row.setdefault("launch", {})
+    if isinstance(lt, dict) and row.get("exe") == lt.get("new"):
+        old = lt.get("exe", "")
+        row["exe"] = old if (not old or valid_exe(folder, old)) else row.get("exe")
+        launch["args"] = str(lt.get("args", ""))
+    env = dict(launch.get("env") or {})
+    for k, old in (m.get("env") or {}).items():
+        if old is None:
+            env.pop(k, None)
+        else:
+            env[k] = old
+    for k, toks in (m.get("envtokens") or {}).items():
+        left = [t for t in env.get(k, "").split(";") if t and t not in toks]
+        if left:
+            env[k] = ";".join(left)
+        else:
+            env.pop(k, None)
+    try:
+        launch["env"] = parse_env(env)
+    except ValueError:
+        launch["env"] = {}
+    errors = []
+    for item in reversed(m.get("ini") or []):
+        try:
+            p = _manifest_target(folder, item["file"])
+            if p.is_file() and not p.is_symlink() and not item.get("pending"):
+                ini_update(p, item.get("section"), str(item["key"]), item.get("old"))
+        except (ValueError, OSError, KeyError) as e:
+            errors.append(str(e))
+    for r in m.get("added") or []:
+        try:
+            p = _manifest_target(folder, r)
+            if p.is_file() and not p.is_symlink():
+                p.unlink()
+        except (ValueError, OSError) as e:
+            errors.append(str(e))
+    for r in m.get("replaced") or []:
+        try:
+            keep = bdir.joinpath("files", *safe_name(r))
+            p = _manifest_target(folder, r)
+            if keep.is_file() and not keep.is_symlink() and not p.is_symlink():
+                _write_file(p, _read_file(keep, 2*FIX_LIMIT))
+        except (ValueError, OSError) as e:
+            errors.append(str(e))
+    for r in sorted(m.get("dirs") or [], key=len, reverse=True):
+        try:
+            d = _manifest_target(folder, r)
+            if d.is_dir() and not d.is_symlink():
+                d.rmdir()
+        except (ValueError, OSError):
+            pass
+    if errors:
+        log.warning("OldGames fix undo: %s", "; ".join(errors[:5]))
+    return errors
+
+
+def fix_revert(folder, row, fid):
+    """Скасувати застосований фікс: лише зі статусом applied у бібліотеці й маніфестом цієї гри й цього фіксу."""
+    folder = Path(folder)
+    key = check_key(row.get("key", ""))
+    bdir = fix_backup_dir(key, fid)
+    if (row.get("fixes") or {}).get(fid, {}).get("status") != "applied":
+        raise ValueError("Фікс не застосовано")
+    mf = bdir/"manifest.json"
+    if bdir.is_symlink() or not mf.is_file() or mf.is_symlink():
+        row.get("fixes", {}).pop(fid, None)
+        raise ValueError("Бекап фіксу не знайдено")
+    m = json.loads(_read_file(mf, 4*MIB).decode("utf8"))
+    if m.get("id") != fid or m.get("key") != key:
+        raise ValueError("Маніфест фіксу не відповідає грі")
+    errors = _fix_undo(folder, row, m, bdir)
+    if errors:
+        raise ValueError("Фікс скасовано не повністю: "+errors[0])
+    shutil.rmtree(bdir)
+    try:
+        bdir.parent.rmdir()
+    except OSError:
+        pass
+    row.get("fixes", {}).pop(fid, None)
+    return m
+
+
+# PCGamingWiki: лише відкритий api.php (пошук + вікітекст), ≤1 запит/с, кеш 14 днів, атрибуція CC BY-NC-SA
+PCGW_API = "https://www.pcgamingwiki.com/w/api.php"
+PCGW_UA = "OldGames-Decky (github.com/olliolliolli/oldgames)"
+PCGW_ATTRIBUTION = "Дані: PCGamingWiki (CC BY-NC-SA)"
+_pcgw_lock = threading.Lock()
+_pcgw_last = [0.0]
+
+
+def pcgw_get(params):
+    from urllib.parse import urlencode
+    with _pcgw_lock:
+        wait = 1.0-(time.monotonic()-_pcgw_last[0])
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            req = Request(PCGW_API+"?"+urlencode(dict(params, format="json", formatversion="2")), headers={"User-Agent": PCGW_UA})
+            with build_opener(HTTPSHandler(context=tls_context())).open(req, timeout=15) as f:
+                data = f.read(4000000)
+        finally:
+            _pcgw_last[0] = time.monotonic()
+    return json.loads(data.decode("utf8"))
+
+
+def wiki_template(text, name):
+    """Параметри шаблону {{Name …}} верхнього рівня (з урахуванням вкладених {{ }} і [[ ]])."""
+    m = re.search(r"\{\{\s*"+re.escape(name)+r"\s*(?=[|\n}])", text, re.I)
+    if not m:
+        return None
+    i, depth, start = m.start(), 0, m.end()
+    while i < len(text):
+        if text.startswith("{{", i):
+            depth += 1
+            i += 2
+        elif text.startswith("}}", i):
+            depth -= 1
+            i += 2
+            if depth == 0:
+                break
+        else:
+            i += 1
+    body = text[start:i-2]
+    params, cur, d = [], "", 0
+    j = 0
+    while j < len(body):
+        two = body[j:j+2]
+        if two in ("{{", "[["):
+            d += 1
+            cur += two
+            j += 2
+            continue
+        if two in ("}}", "]]"):
+            d -= 1
+            cur += two
+            j += 2
+            continue
+        if body[j] == "|" and d == 0:
+            params.append(cur)
+            cur = ""
+        else:
+            cur += body[j]
+        j += 1
+    params.append(cur)
+    out = {}
+    for p in params:
+        if "=" in p:
+            k, v = p.split("=", 1)
+            out[k.strip().lower()] = v.strip()
+    return out
+
+
+def wiki_clean(v):
+    v = re.sub(r"<ref[^>]*/>|<ref[^>]*>.*?</ref>", "", v or "", flags=re.S | re.I)
+    for _ in range(5):
+        v2 = re.sub(r"\{\{(?:file|code)\|([^{}|]*)[^{}]*\}\}", r"\1", v, flags=re.I)
+        v2 = re.sub(r"\{\{[^{}]*\}\}", "", v2)
+        if v2 == v:
+            break
+        v = v2
+    v = re.sub(r"\[\[(?:[^\]|]*\|)?([^\]]*)\]\]", r"\1", v)
+    v = re.sub(r"\[https?://\S+\s+([^\]]+)\]", r"\1", v)
+    v = re.sub(r"<[^>]+>", "", v)
+    return " ".join(unescape(v).split())
+
+
+def pcgw_url(title):
+    return "https://www.pcgamingwiki.com/wiki/"+quote(title.replace(" ", "_"), safe=":()_,'!&-")
+
+
+VIDEO_KEYS = ("widescreen resolution", "ultrawidescreen", "4k ultra hd", "fov", "windowed", "borderless windowed", "vsync", "60 fps", "120 fps", "hdr")
+
+
+def parse_pcgw(text, title):
+    video = wiki_template(text, "Video") or {}
+    api = wiki_template(text, "API") or {}
+    out = dict(found=True, title=title, url=pcgw_url(title), attribution=PCGW_ATTRIBUTION,
+               video={k: wiki_clean(video.get(k, "")) for k in VIDEO_KEYS},
+               fps_notes=wiki_clean(video.get("120 fps notes", ""))[:200],
+               api=dict(direct3d=wiki_clean(api.get("direct3d versions", "")), directdraw=wiki_clean(api.get("directdraw versions", "")),
+                        opengl=wiki_clean(api.get("opengl versions", "")), glide=wiki_clean(api.get("glide versions", "")),
+                        vulkan=wiki_clean(api.get("vulkan versions", "")), win32=wiki_clean(api.get("windows 32-bit exe", "")),
+                        win64=wiki_clean(api.get("windows 64-bit exe", ""))),
+               engines=[e.strip() for e in re.findall(r"\{\{Infobox game/row/engine\|([^}|]+)", text)][:3])
+    return out
+
+
+def pcgw_lookup(title, page_title=None, get=pcgw_get):
+    want = norm_title(title)
+    page = page_title
+    if not page:
+        hits = [h.get("title", "") for h in (get(dict(action="query", list="search", srsearch=title, srlimit=8)).get("query") or {}).get("search") or []]
+        page = next((h for h in hits if norm_title(h) == want), None) or next((h for h in hits if norm_title(h).startswith(want)), None)
+    if not page:
+        return dict(found=False, attribution=PCGW_ATTRIBUTION)
+    d = get(dict(action="query", prop="revisions", rvprop="content", rvslots="main", titles=page, redirects=1))
+    pages = (d.get("query") or {}).get("pages") or []
+    if not pages or pages[0].get("missing") or not pages[0].get("revisions"):
+        return dict(found=False, attribution=PCGW_ATTRIBUTION)
+    p = pages[0]
+    return parse_pcgw(p["revisions"][0]["slots"]["main"]["content"], p["title"])
+
+
+def pcgw_cached(title, page_title=None, get=pcgw_get, now=None):
+    now = now or time.time()
+    cache = plugin_dir("cache", "pcgw", hashlib.sha1(norm_title(page_title or title).encode()).hexdigest()+".json")
+    try:
+        hit = json.loads(cache.read_text("utf8"))
+        ttl = 14*86400 if hit["data"].get("found") else 86400
+        if now-hit["ts"] < ttl:
+            return hit["data"]
+    except (OSError, ValueError, KeyError):
+        pass
+    data = pcgw_lookup(title, page_title, get)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dict(ts=now, data=data), ensure_ascii=False), "utf8")
+    tmp.replace(cache)
+    return data
 
 
 # ---------------------------------------------------------------- плагін
 
+DB_LOCK = threading.RLock()
+
+
+def load_db():
+    for path in (DB, DB.with_name("library.json.bak")):
+        try:
+            data = json.loads(path.read_text("utf8"))
+            if isinstance(data, dict) and isinstance(data.get("games", {}), dict):
+                if path != DB:
+                    log.warning("OldGames: library.json пошкоджено — відновлено з резервної копії")
+                return data
+        except (OSError, ValueError):
+            continue
+    return {"default": "", "games": {}}
+
+
 class Plugin:
+    def __init__(self):
+        self.locks = set()
+        self.bg = set()
+        self.job = None
+        self.task = None
+
     async def _main(self):
         self.items = {}
         self.meta = {}
@@ -1261,14 +2925,15 @@ class Plugin:
         self.steam_wait = {}
         self.preview = None
         self.preview_result = None
-        self.db = json.loads(DB.read_text()) if DB.exists() else {"default": "", "games": {}}
+        self.locks = set()
+        self.db = load_db()
         self.db.setdefault("games", {})
         self.db.setdefault("default", "")
         try:
             await asyncio.to_thread(self._startup)
         except Exception as e:
             log.error("OldGames startup: %r", e)
-        log.info("OldGames %s: %d ігор, MEGA: %s", VERSION, len(self.db["games"]), bool(mega_tool()))
+        log.info("OldGames %s: %d ігор, MEGA: %s", VERSION, len(self.db["games"]), mega_ready())
         self.preview = asyncio.create_task(self._preview())
 
     def _startup(self):
@@ -1276,10 +2941,10 @@ class Plugin:
         ROOT.mkdir(parents=True, exist_ok=True)
         # самодостатній скрипт запуску: копія main.py поза текою плагіна
         me = Path(__file__).read_bytes()
-        if not RUNNER.exists() or RUNNER.read_bytes() != me:
-            tmp = RUNNER.with_suffix(".tmp")
-            tmp.write_bytes(me)
-            tmp.replace(RUNNER)
+        if RUNNER.is_symlink() or not RUNNER.exists() or RUNNER.read_bytes() != me:
+            if RUNNER.is_symlink():
+                RUNNER.unlink()                    # аудит 0.10.0 (MEDIUM): чужий symlink на місці runner не переписуємо
+            write_atomic(RUNNER, me)               # унікальний тимчасовий файл, без передбачуваного .tmp
         try:
             if migrate_legacy_tools():
                 log.info("OldGames: tools перенесено в %s", plugin_path("tools"))
@@ -1289,8 +2954,12 @@ class Plugin:
         for k, row in list(self.db["games"].items()):
             try:
                 check_key(k)
-                folder = game_dir(row, k)
-            except ValueError:
+                folder = game_dir(row, k, marker=False)
+                rel = row.get("exe") or row.get("installer") or ""
+                if not owned(folder, k) and row.get("key", k) == k and rel and valid_exe(folder, rel):
+                    write_marker(folder, k)   # ігри, встановлені до 0.10.0
+                    log.info("OldGames marker %s", k)
+            except (ValueError, OSError):
                 continue
             try:
                 if migrate_row(row, folder):
@@ -1299,18 +2968,16 @@ class Plugin:
             except Exception as e:
                 log.warning("OldGames migrate %s: %r", k, e)
             script = ROOT/f"play-{k}"
-            if script.exists() and script.read_text() != play_script(k):
-                script.write_text(play_script(k))
+            if script.is_file() and not script.is_symlink() and script.read_text() != play_script(k):
+                write_atomic(script, play_script(k).encode())
                 script.chmod(0o700)
         if changed:
             self.save()
-        # тимчасові теки після збою (старші за годину)
-        for root in drives().values():
+        # лише власні тимчасові теки (<носій>/Games/OldGames/.tmp/* з маркером), старші за годину (HIGH-01)
+        for key in drives():
             try:
-                for p in Path(root).glob("tmp*"):
-                    if p.is_dir() and not p.is_symlink() and time.time()-p.stat().st_mtime > 3600:
-                        shutil.rmtree(p, ignore_errors=True)
-            except OSError:
+                clean_tmp(drive(key))
+            except (OSError, ValueError):
                 pass
 
     async def _preview(self, delays=(5, 15, 30, 60, 120, 300)):
@@ -1333,10 +3000,22 @@ class Plugin:
 
     def save(self):
         safe()
-        ROOT.mkdir(parents=True, exist_ok=True)
-        tmp = DB.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.db))
-        tmp.replace(DB)
+        with DB_LOCK:
+            ROOT.mkdir(parents=True, exist_ok=True)
+            no_symlinks(ROOT, HOME)
+            data = json.dumps(self.db, ensure_ascii=False)
+            fd, tmp = tempfile.mkstemp(dir=ROOT, prefix=".library-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf8") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                if DB.is_file() and not DB.is_symlink():
+                    write_atomic(DB.with_name("library.json.bak"), DB.read_bytes())
+                os.replace(tmp, DB)
+            except BaseException:
+                Path(tmp).unlink(missing_ok=True)
+                raise
 
     async def _cached(self, name, ttl, fn):
         hit = self.cache.get(name)
@@ -1356,7 +3035,7 @@ class Plugin:
         st = await self._cached("storage", 10, storage)
         tl = await self._cached("tools", 10, lambda: list(tools()))
         lc = await self._cached("local", 10, lambda: list(local()))
-        mg = await self._cached("mega", 60, lambda: bool(mega_tool()))
+        mg = await self._cached("mega", 60, mega_ready)
         await self._cached("markers", 10, self._markers)
         return dict(**self.db, storage=st, tools=tl, local=lc, mega=mg, version=VERSION,
                     task=self.task.snapshot() if self.task else None, busy=bool(self.job))
@@ -1388,7 +3067,7 @@ class Plugin:
         if key in fav:
             del fav[key]
         elif row:
-            fav[key] = dict(row, zip=bool(self.downloads.get(key, ([],))[0]))
+            fav[key] = dict(row, zip=bool((self.downloads.get(key) or {}).get("win")))
         self.save()
 
     async def search(self, q, n, order="popular"):
@@ -1434,12 +3113,12 @@ class Plugin:
             if key not in self.downloads:
                 async with gate:
                     body = await asyncio.to_thread(page, SITE+"game/"+key+"/")
-                links = re.findall(r'game-file-link" href="https://oldgamesdownload.com/file/([a-f0-9-]+)/".*?game-file-name">([^<]+)', body, re.S)
                 self.meta[key] = metadata(body)
-                self.downloads[key] = (files(body), [[uid, unescape(name)] for uid, name in links])
-            win, links = self.downloads[key]
-            if not links:
-                return None
+                self.downloads[key] = parse_page_files(body)
+            d = self.downloads[key]
+            win = d["win"]
+            if not win and not d["other"]:
+                return None  # немає Windows-версії (DOS/Mac/консолі) — не показуємо
             row.update(self.meta.get(key, {}))
             self.items[key] = row
             return dict(**row, zip=bool(win))
@@ -1455,25 +3134,38 @@ class Plugin:
             if not row:
                 raise ValueError("Повторіть пошук гри")
             body = await asyncio.to_thread(page, SITE+"game/"+k+"/")
-            links = re.findall(r'game-file-link" href="https://oldgamesdownload.com/file/([a-f0-9-]+)/".*?game-file-name">([^<]+)', body, re.S)
-            self.downloads[k] = (files(body), [[uid, unescape(name)] for uid, name in links])
+            self.downloads[k] = parse_page_files(body)
             self.items[k] = row
-        win, links = self.downloads[k]
-        return dict(win=win, other=[v for v in links if v not in win])
+        d = self.downloads[k]
+        return dict(win=[[w["uid"], w["display"], w.get("size", ""), parse_size(w.get("size")), len(w["parts"])] for w in d["win"]],
+                    other=d["other"], docs=d["docs"], mega_big=MEGA_BIG)
 
     async def mirrors(self, uid):
         return await asyncio.to_thread(sources, uid)
 
     async def _unload(self):
-        if self.preview is not None and not self.preview.done():
-            self.preview.cancel()
-        if self.job:
-            if self.task:
-                self.task.stop.set()
+        if self.task:
+            self.task.stop.set()
+        for t in [self.preview, self.job, *getattr(self, "bg", set())]:
+            if t is None or t.done():
+                continue
+            if t is not self.job:
+                t.cancel()
             try:
-                await asyncio.wait_for(asyncio.shield(self.job), 5)
-            except Exception:
-                pass
+                await asyncio.wait_for(asyncio.shield(t), 5)
+            except BaseException:
+                t.cancel()
+                try:
+                    await t
+                except BaseException:
+                    pass
+
+    async def resume_task(self):
+        """«Продовжити зараз» для паузи через ліміт MEGA."""
+        if self.task and not self.task.finished:
+            self.task.resume.set()
+            return True
+        return False
 
     async def cancel(self):
         if self.job and self.task:
@@ -1498,6 +3190,9 @@ class Plugin:
 
     async def _run(self, task, fn, args):
         ticker = asyncio.create_task(self._ticker(task))
+        self.bg = getattr(self, "bg", set())
+        self.bg.add(ticker)
+        ticker.add_done_callback(self.bg.discard)
         try:
             row = await asyncio.to_thread(fn, task, *args)
             self.db["games"][task.key] = row
@@ -1519,6 +3214,10 @@ class Plugin:
             log.info("OldGames task %s: %s", task.key, task.status)
         except Exception as e:
             msg = "Архів пошкоджений. Спробуйте інше джерело." if isinstance(e, zipfile.BadZipFile) else (str(e) or type(e).__name__)
+            if task.created is not None and task.row and task.key not in self.db["games"]:
+                # тека гри вже на місці — реєструємо, щоб її можна було довстановити або видалити
+                self.db["games"][task.key] = dict(task.row, state=task.row.get("state") or "needs_exe")
+                self.save()
             task.finish(error=msg)
             log.warning("OldGames task %s: %s", task.key, msg)
         finally:
@@ -1541,6 +3240,8 @@ class Plugin:
         check_key(k)
         if self.job:
             raise ValueError("Триває інше завантаження")
+        if k in self.locks:
+            raise ValueError("Для цієї гри вже виконується інша операція")
         if k in self.db["games"]:
             raise ValueError("Гру вже встановлено")
         src = self.items.get(k) or self.db.get("favorites", {}).get(k)
@@ -1551,11 +3252,8 @@ class Plugin:
             raise ValueError("Замало місця на диску")
         if (root/k).exists():
             raise ValueError("Папка гри вже існує")
-        if filename:
-            archive = local().get(filename)
-            info = zip_inspect(archive, src.get("title", "")) if archive else None
-            if not info or not info["ok"]:
-                raise ValueError("Цей архів не схожий на гру" + (f": {info['reason']}" if info else ""))
+        if filename and filename not in await asyncio.to_thread(local):
+            raise ValueError("Архів не знайдено в ~/Downloads")
         row = {x: y for x, y in src.items() if x != "zip"}
         row["disk"] = disk
         self.db["disk"] = disk
@@ -1565,32 +3263,60 @@ class Plugin:
         self._start(task, self.prepare, row, uid, filename, preferred)
 
     def prepare(self, task, row, uid, filename, preferred):
-        k = row["key"]
+        k = check_key(task.key)          # HIGH-02: лише перевірений ключ задачі
+        row["key"] = k
+        task.row = row
         root = drive(row["disk"])
         root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=root) as temp:
+        with tempfile.TemporaryDirectory(dir=tmp_root(root), prefix="og-") as temp:
             t = Path(temp)
+            (t/TMP_MARKER).write_text(json.dumps(dict(key=k, pid=os.getpid(), ts=int(time.time()))), "utf8")
             if filename:
-                src = local()[filename]
-                row["archive"] = filename
+                task.set(status="Копіюю архів з ~/Downloads…")
+                src = t/safe_file_name(filename)
+                row["sha256_list"] = [copy_local(local().get(filename), src, task)]
+                info = zip_inspect(src, row.get("title", ""))
+                if not info["ok"]:
+                    raise ValueError("Цей архів не схожий на гру: "+info["reason"])
+                row.update(archive=filename, source="local", source_label="Імпорт ~/Downloads", archive_size=src.stat().st_size)
+                name = filename
             else:
                 task.begin("download", "Підключення…")
-                names = dict(files(page(SITE+"game/"+k+"/")))
+                found = parse_page_files(page(SITE+"game/"+k+"/"))["win"]
+                names = {w["uid"]: w for w in found}
                 if uid not in names and len(names) == 1:
                     uid = next(iter(names))           # 0.9.1: єдиний файл гри — беремо його (UI міг не встигнути вибрати)
                 if uid not in names:
                     raise ValueError("Файл недоступний" if not names else "Виберіть файл гри у картці (їх кілька)")
-                row["archive"] = names[uid]
-                src = t/"download.zip"
-                download(uid, src, task, preferred, parse_size(row.get("size")))
-            task.begin("unpack", "Розпакування й перевірка ZIP…")
+                entry = names[uid]
+                row["archive"] = entry["name"]
+                dl = t/"dl"
+                dl.mkdir()
+                task.part_count = len(entry["parts"])
+                labels, sums, paths = [], [], []
+                for n, part in enumerate(entry["parts"]):
+                    task.part_index = n
+                    dst = dl/safe_file_name(part["name"])
+                    labels.append(download(part["uid"], dst, task, preferred, parse_size(entry.get("size")) if len(entry["parts"]) == 1 else 0, key=k, root=root))
+                    paths.append(dst)
+                task.part_index, task.part_count = 0, 1
+                task.source = " + ".join(dict.fromkeys(labels))
+                task.set(status="Перевірка SHA-256…")
+                sums = [sha256_file(x) for x in paths]
+                row.update(source="site", source_label="oldgamesdownload.com · "+task.source, sha256_list=sums, archive_size=sum(x.stat().st_size for x in paths))
+                src, name = paths[0], entry["name"]
+            task.sha256 = (row.get("sha256_list") or [""])[0]
+            task.source = task.source or row.get("source_label", "")
+            task.begin("unpack", "Розпакування…")
             folder = t/"game"
             folder.mkdir()
-            unpack(src, folder, task)
+            unpack_any(src, folder, task, name)
+            write_marker(folder, k)
             guard(task, t)
-            if (root/k).exists():
+            if (root/k).exists() or (root/k).is_symlink():
                 raise ValueError("Папка вже існує")
             folder.rename(root/k)
+            task.created = root/k
         row.update(version=row.get("version", ""), exe="")
         return self._setup(task, row, root/k)
 
@@ -1603,15 +3329,21 @@ class Plugin:
             task.drop("install")
             task.begin("detect", "Пошук файлу запуску…")
             row.update(exe=info["exe"], state="ready")
-            return row
+            return self._auto_fixes(task, row, folder)
         if info["kind"] != "installer":
-            task.drop("install")
+            task.drop("install", "fixes")
             row.update(state="needs_exe")
             task.warning = "Не вдалося визначити файл запуску — виберіть EXE у картці гри"
             return row
         row.update(installer=info["installer"], tech=info["tech"], exe="", state="needs_install")
+        if row.get("source") == "local":
+            row["installer_sha256"] = sha256_file(Path(folder).joinpath(*safe_name(info["installer"])))
+            row.pop("installer_confirmed", None)
+            task.drop("install", "fixes")
+            task.warning = "Архів з ~/Downloads містить інсталятор — він запуститься лише після вашого підтвердження (кнопка «Встановити гру»)"
+            return row
         if not silent_capable(info["tech"]):
-            task.drop("install")
+            task.drop("install", "fixes")
             task.warning = f"{TECH_NAMES.get(info['tech'], info['tech'])}: потрібне ручне встановлення (кнопка «Встановити вручну»)"
             return row
         return self._install(task, row, folder)
@@ -1620,7 +3352,8 @@ class Plugin:
         k = row["key"]
         task.begin("install", f"Встановлення ({TECH_NAMES.get(row.get('tech'), '')})…")
         try:
-            self._silent_install(task, row, folder)
+            with GameLock(folder):
+                self._silent_install(task, row, folder)
         except Stop:
             raise
         except Exception as e:
@@ -1631,19 +3364,54 @@ class Plugin:
         if found:
             row.update(exe=found[0], state="ready", candidates=found[:8], artRevision=0)
             task.warning = None
-        elif not task.warning:
+            return self._auto_fixes(task, row, folder)
+        if not task.warning:
             task.warning = "Інсталятор завершився, але гру не знайдено. Спробуйте «Встановити вручну»."
+        task.drop("fixes")
+        return row
+
+    def _auto_fixes(self, task, row, folder):
+        """Фікси з бази з auto=true — одразу після встановлення. Збій фіксу не ламає встановлення гри."""
+        gf = game_fixes(row, load_fixdb())
+        autos = [f for f in (gf or {}).get("fixes", []) if f.get("auto")]
+        if not autos:
+            task.drop("fixes")
+            return row
+        task.begin("fixes", "Фікси з бази OldGames…")
+        failed = []
+        try:
+            lock = GameLock(folder).acquire()
+        except ValueError as e:
+            task.warning = f"Фікси не застосовано: {e}"
+            return row
+        for i, f in enumerate(autos):
+            task.set(pct=i/len(autos), status="Фікс: "+f.get("name", f["id"]))
+            try:
+                fix_apply(folder, row, f, stop=task.stop)
+                row["fixes"][f["id"]]["auto"] = True
+                log.info("OldGames fix %s/%s applied", row["key"], f["id"])
+            except Stop:
+                raise
+            except Exception as e:
+                row.setdefault("fixes", {})[f["id"]] = dict(status="failed", name=f.get("name", f["id"]), error=str(e) or type(e).__name__, ts=int(time.time()), auto=True)
+                failed.append(f.get("name", f["id"]))
+                log.warning("OldGames fix %s/%s: %r", row["key"], f["id"], e)
+        lock.release()
+        task.set(pct=1)
+        if failed:
+            task.warning = "Гру встановлено, але не вдалося застосувати фікс: "+", ".join(failed)+". Деталі — у картці гри."
         return row
 
     def _silent_install(self, task, row, folder):
         k = row["key"]
-        installer = Path(folder).joinpath(*safe_name(row["installer"]))
-        if not valid_exe(folder, row["installer"]):
-            raise ValueError("інсталятор не знайдено")
+        installer = installer_gate(folder, row)
         name, proton, fallback = pick_proton(row.get("version"), self.db.get("default"), tools())
         prefix = Path(folder)/"prefix"
         prefix.mkdir(exist_ok=True)
         pfx = prefix/"pfx"
+        for d in (prefix, pfx):
+            if d.is_symlink() or (d.exists() and not d.resolve().is_relative_to(Path(folder).resolve())):
+                raise ValueError("Префікс Proton гри — символьне посилання або поза текою гри")
         cmd = [str(proton), "waitforexitandrun", *installer_command(row["tech"], installer, k, pfx/"drive_c")]
         env = clean_env()
         env.update(session_env())
@@ -1651,7 +3419,7 @@ class Plugin:
         estimate = max(int(dir_size(installer.parent)*1.5), 50*MIB)
         watch = lambda: sum(dir_size(d) for d in [pfx/"drive_c/Games"] + [pfx/"drive_c"/n/c.name for n in ("Program Files", "Program Files (x86)") if (pfx/"drive_c"/n).is_dir() for c in (pfx/"drive_c"/n).iterdir() if c.name.lower() not in SYSTEM_DIRS and not c.name.lower().startswith("windows")] if d.is_dir())
         baseline = watch() if pfx.is_dir() else 0
-        plugin_path("logs").mkdir(parents=True, exist_ok=True)
+        plugin_dir("logs").mkdir(parents=True, exist_ok=True)
         log.info("OldGames install %s via %s%s: %s", k, name, " (запасний)" if fallback else "", " ".join(cmd[2:]))
         with open(plugin_path("logs", f"{k}-install.log"), "ab") as out:
             proc = subprocess.Popen(cmd, cwd=str(installer.parent), env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
@@ -1673,7 +3441,7 @@ class Plugin:
                     task.stop.wait(2)
             finally:
                 if proc.poll() is None:
-                    proc.kill()
+                    kill_group(proc)
                     ws = wineserver(proton)
                     if ws:
                         subprocess.call([str(ws), "-k"], env=dict(env, WINEPREFIX=str(pfx)), timeout=30)
@@ -1683,18 +3451,28 @@ class Plugin:
                     subprocess.call([str(ws), "-w"], env=dict(env, WINEPREFIX=str(pfx)), timeout=300)
                 except subprocess.TimeoutExpired:
                     subprocess.call([str(ws), "-k"], env=dict(env, WINEPREFIX=str(pfx)), timeout=30)
+                    raise ValueError("процеси інсталятора не завершились за 5 хв — примусово зупинено")
         if proc.returncode:
             raise ValueError(f"код виходу {proc.returncode}")
 
-    async def install_game(self, k, mode="auto"):
-        """needs_install → тиха установка в задачі або ручний режим (вікно інсталятора через ярлик Steam)."""
+    async def install_game(self, k, mode="auto", confirm=""):
+        """needs_install → тиха установка в задачі або ручний режим (вікно інсталятора через ярлик Steam).
+        Для архіву з ~/Downloads — лише після підтвердження: confirm має дорівнювати SHA-256 архіву."""
         safe()
         row = self._row(k)
         if self.job:
             raise ValueError("Триває інша задача")
+        if k in self.locks:
+            raise ValueError("Для цієї гри вже виконується інша операція")
         if row.get("state") != "needs_install" or not row.get("installer"):
             raise ValueError("Гра не потребує встановлення")
+        if row.get("source") == "local":
+            if not confirm or confirm != (row.get("sha256_list") or [""])[0]:
+                raise ValueError("Підтвердіть запуск інсталятора з локального архіву")
+            row["installer_confirmed"] = confirm
+            self.save()
         folder = game_dir(row, k)
+        await asyncio.to_thread(installer_gate, folder, row)
         if mode == "manual" or not silent_capable(row.get("tech", "")):
             info = await self.shortcut_info(k)
             return dict(info, manual=True)
@@ -1759,6 +3537,12 @@ class Plugin:
         await emit("og_state")
         return exe
 
+    async def ack_installer(self):
+        """Користувач прочитав попередження: інсталятори старих ігор виконують код у префіксі Proton."""
+        self.db["installer_ack"] = int(time.time())
+        self.save()
+        return True
+
     async def set_disk(self, disk):
         drive(disk)
         self.db["disk"] = disk
@@ -1815,7 +3599,7 @@ class Plugin:
     async def image(self, url):
         if not re.fullmatch(r"https://(?:images\.launchbox-app\.com/[a-f0-9-]+|oldgamesdownload\.com/wp-content/uploads/[\w./-]+)\.(?:jpg|jpeg|webp|png)", url):
             raise ValueError("Невідоме зображення")
-        cache = plugin_path("cache", "img")/(hashlib.sha1(url.encode()).hexdigest()+Path(urlsplit(url).path).suffix)
+        cache = plugin_dir("cache", "img")/(hashlib.sha1(url.encode()).hexdigest()+Path(urlsplit(url).path).suffix)
 
         def load():
             if cache.is_file():
@@ -1885,26 +3669,48 @@ class Plugin:
         if not RUNNER.exists():
             RUNNER.write_bytes(Path(__file__).read_bytes())
         script = ROOT/("play-"+k)
-        script.write_text(play_script(k))
+        no_symlinks(ROOT, HOME)
+        write_atomic(script, play_script(k).encode())
         script.chmod(0o700)
         return script
 
     async def shortcut_info(self, k):
-        """Шлях для ярлика Steam без зміни exe (для sync)."""
+        """Шлях для ярлика Steam без зміни exe (для sync); owned — чи підтверджує shortcuts.vdf, що AppID наш."""
         row = self._row(k)
         script = self._script(k)
-        return dict(path=str(script), dir=str(ROOT), appid=row.get("appid", 0))
+        appid = row.get("appid", 0)
+        owned_ = None
+        if appid:
+            vdfs = [v for v in (STEAM/"userdata").glob("*/config/shortcuts.vdf") if v.is_file()]
+            if vdfs:
+                owned_ = await asyncio.to_thread(shortcut_owner, appid, k) is not None
+        return dict(path=str(script), dir=str(ROOT), appid=appid, owned=owned_)
+
+    async def shortcut_reset(self, k):
+        """AppID у бібліотеці не належить ярлику OldGames цієї гри — забути його (створиться новий ярлик)."""
+        row = self._row(k)
+        for x in ("appid", "artwork", "artRevision", "shortcut_exe"):
+            row.pop(x, None)
+        self.save()
+        return True
 
     async def launch(self, k, exe):
         safe()
         check_key(k)
         row = self._row(k)
+        if k in self.locks or (self.job and self.task and self.task.key == k and not self.task.finished):
+            raise ValueError("З грою виконується інша операція — зачекайте")
         folder = game_dir(row, k)
+        GameLock(folder, exclusive=False).acquire().release()
         if exe:
             if exe not in await self.programs(k) and not valid_exe(folder, exe):
                 raise ValueError("EXE не знайдено")
             if is_installer(folder.joinpath(*safe_name(exe))):
-                # інсталятор не запам'ятовуємо як гру
+                # інсталятор не запам'ятовуємо як гру; для локального архіву — нове підтвердження (HIGH-05)
+                if exe != row.get("installer"):
+                    row.pop("installer_confirmed", None)
+                    if row.get("source") == "local":
+                        row["installer_sha256"] = await asyncio.to_thread(sha256_file, folder.joinpath(*safe_name(exe)))
                 row.update(installer=exe, tech=exe_tech(folder.joinpath(*safe_name(exe))) or "unknown", state="needs_install", exe="")
             else:
                 row.update(exe=exe, state="ready")
@@ -1928,7 +3734,9 @@ class Plugin:
     async def shortcut(self, k, appid):
         if not 0 < int(appid) < 2**32:
             raise ValueError("Steam не створив ярлик")
-        self._row(k)["appid"] = int(appid)
+        row = self._row(k)
+        row["appid"] = int(appid)
+        row["shortcut_exe"] = str(ROOT/f"play-{k}")
         self.save()
 
     async def collection(self, cid=""):
@@ -1937,6 +3745,94 @@ class Plugin:
             raise ValueError("ID колекції")
         self.db["collection"] = cid
         self.save()
+
+    # ------------------------------------------------------------ фікси і PCGamingWiki
+
+    def _fix_lookup(self, row):
+        gf = game_fixes(row, load_fixdb()) or dict(fixes=[], info=[], entry={})
+        return gf, {f["id"]: f for f in gf["fixes"]}
+
+    def _fix_public(self, f):
+        return {x: f.get(x) for x in ("id", "name", "desc", "note", "type", "auto", "source", "license", "version")}
+
+    async def fixes(self, k):
+        row = self._row(k)
+        gf, by = self._fix_lookup(row)
+        state = row.get("fixes") or {}
+        applied = [dict(self._fix_public(by.get(fid, {"id": fid})), **{x: st.get(x) for x in ("status", "error", "ts", "auto")}, name=st.get("name") or fid) for fid, st in state.items()]
+        available = [self._fix_public(f) for f in gf["fixes"] if f["id"] not in state]
+        return dict(matched=bool(gf.get("entry")), applied=applied, available=available, info=gf["info"], ready=row.get("state") == "ready" and bool(row.get("exe")))
+
+    async def apply_fix(self, k, fid):
+        safe()
+        row = self._row(k)
+        self._lock(k)
+        try:
+            return await self._apply_fix(k, row, fid)
+        finally:
+            self.locks.discard(k)
+
+    async def _apply_fix(self, k, row, fid):
+        folder = game_dir(row, k)
+        _, by = self._fix_lookup(row)
+        fix = by.get(fid)
+        if not fix:
+            raise ValueError("Фікс не знайдено в базі")
+        if (row.get("fixes") or {}).get(fid, {}).get("status") == "failed":
+            row["fixes"].pop(fid, None)
+
+        def work():
+            with GameLock(folder):
+                if game_running(folder):
+                    raise ValueError("Гра запущена — закрийте її")
+                return fix_apply(folder, row, fix)
+        try:
+            await asyncio.to_thread(work)
+        except Exception as e:
+            row.setdefault("fixes", {})[fid] = dict(status="failed", name=fix.get("name", fid), error=str(e) or type(e).__name__, ts=int(time.time()))
+            self.save()
+            raise ValueError(f"Фікс не застосовано: {e}")
+        self.save()
+        await emit("og_state")
+        return row["fixes"][fid]
+
+    async def revert_fix(self, k, fid):
+        safe()
+        row = self._row(k)
+        self._lock(k)
+        try:
+            return await self._revert_fix(k, row, fid)
+        finally:
+            self.locks.discard(k)
+
+    async def _revert_fix(self, k, row, fid):
+        folder = game_dir(row, k)
+        if (row.get("fixes") or {}).get(fid, {}).get("status") == "failed":
+            row["fixes"].pop(fid, None)
+            self.save()
+            return True
+        def work():
+            with GameLock(folder):
+                if game_running(folder):
+                    raise ValueError("Гра запущена — закрийте її")
+                return fix_revert(folder, row, fid)
+        try:
+            await asyncio.to_thread(work)
+        finally:
+            self.save()
+        await emit("og_state")
+        return True
+
+    async def pcgw_info(self, k):
+        row = self.db["games"].get(k) or self.items.get(k) or self.db.get("favorites", {}).get(k)
+        if not row:
+            raise ValueError("Повторіть пошук гри")
+        gf = game_fixes(row, load_fixdb())
+        page_title = ((gf or {}).get("entry") or {}).get("pcgw")
+        try:
+            return await asyncio.to_thread(pcgw_cached, row.get("title", ""), page_title)
+        except Exception as e:
+            raise ValueError("PCGamingWiki недоступна: "+update_error(e))
 
     # ------------------------------------------------------------ видалення
 
@@ -1955,16 +3851,27 @@ class Plugin:
             except ValueError:
                 pass
             return dict(key=k, title=row.get("title", k), appid=row.get("appid", 0), items=items, total=sum(i["size"] for i in items),
+                        steam_owned=bool(row.get("appid")) and shortcut_owner(row.get("appid"), k) is not None,
                         running=running, saves=saves, busy=bool(self.job and self.task and self.task.key == k),
                         warning="Збереження ігор зазвичай лежать у префіксі Proton (drive_c/users/steamuser) або в теці гри — вони будуть видалені.")
         return await asyncio.to_thread(build)
 
-    async def uninstall(self, k, keep_saves=False):
+    def _lock(self, k):
+        if (self.job and self.task and self.task.key == k) or k in self.locks:
+            raise ValueError("Для цієї гри вже виконується інша операція")
+        self.locks.add(k)
+
+    async def uninstall(self, k, keep_saves=False, force=False):
         safe()
         check_key(k)
         row = self._row(k)
-        if self.job and self.task and self.task.key == k:
-            raise ValueError("Спершу скасуйте задачу цієї гри")
+        self._lock(k)
+        try:
+            return await self._uninstall(k, row, keep_saves, force)
+        finally:
+            self.locks.discard(k)
+
+    async def _uninstall(self, k, row, keep_saves, force):
 
         def work():
             folder = None
@@ -1973,12 +3880,27 @@ class Plugin:
             except ValueError:
                 d = Path(drive(row.get("disk", "internal")))/k
                 if d.exists() or d.is_symlink():
-                    raise  # тека існує, але не наша (симлінк, поза коренем) — нічого не чіпаємо
+                    raise  # тека існує, але не наша (симлінк, поза коренем, без маркера) — нічого не чіпаємо
+            lock = GameLock(folder).acquire() if folder is not None else None
+            try:
+                return removal(folder, lock)
+            finally:
+                if lock is not None:
+                    lock.release()
+
+        def removal(folder, lock):
             if folder is not None and game_running(folder):
                 raise ValueError("Гра ще запущена. Закрийте її й повторіть.")
-            backup = backup_saves(folder, k) if (keep_saves and folder is not None) else ""
+            backup = ""
+            if keep_saves and folder is not None:
+                backup, count = backup_saves(folder, k)
+                if not count and not force:
+                    raise ValueError("NO_SAVES: збережень не знайдено — видалити без копії?")
             plan = removal_plan(row, k)
             freed = sum(i["size"] for i in plan)
+            if folder is not None and game_running(folder):
+                raise ValueError("Гра ще запущена. Закрийте її й повторіть.")
+            steam = False
             for item in plan:
                 p = Path(item["path"])
                 if p.is_symlink():
@@ -1986,15 +3908,23 @@ class Plugin:
                 if item["kind"] == "game":
                     shutil.rmtree(game_dir(row, k))
                 elif item["kind"] == "dir":
-                    if p.is_dir() and p.parent.name in ("shadercache", "compatdata") and p.name.isdigit():
+                    if p.is_dir() and p.parent.name == "shadercache" and p.name == str(row.get("appid")):
+                        shutil.rmtree(p)
+                elif item["kind"] == "pdir":
+                    if p == plugin_dir("backups", k) and p.is_dir():
                         shutil.rmtree(p)
                 else:
                     p.unlink(missing_ok=True)
-            for log_file in plugin_path("logs").glob(f"{k}-*.log"):
-                log_file.unlink(missing_ok=True)
-            return freed, backup
+                steam = steam or item["label"] in ("Обкладинка Steam", "Кеш шейдерів")
+            logs = plugin_dir("logs")
+            if logs.is_dir():
+                for log_file in logs.glob(f"{k}-*.log"):
+                    if not log_file.is_symlink():
+                        log_file.unlink(missing_ok=True)
+            owner = shortcut_owner(row.get("appid"), k) if row.get("appid") else None
+            return freed, backup, owner is not None
         try:
-            freed, backup = await asyncio.to_thread(work)
+            freed, backup, steam_owned = await asyncio.to_thread(work)
         except ValueError:
             raise
         except Exception as e:
@@ -2006,9 +3936,9 @@ class Plugin:
         self.db.get("favorites", {}).pop(k, None)
         self.artcache.pop(k, None)
         self.save()
-        log.info("OldGames uninstalled %s, %.1f МіБ", k, freed/MIB)
+        log.info("OldGames uninstalled %s, %.1f МіБ (ярлик Steam підтверджено: %s)", k, freed/MIB, steam_owned)
         await emit("og_state")
-        return dict(freed=freed, saves=backup)
+        return dict(freed=freed, saves=backup, steam_owned=steam_owned)
 
 
 if __name__ == "__main__":

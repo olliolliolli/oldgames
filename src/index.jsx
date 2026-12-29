@@ -170,10 +170,12 @@ async function updatePlugin(s,info){
  info?.("Перевіряю оновлення…")
  try{
  const u=await call("check_update",true)
+ if(u.blocked){info?.(u.blocked);notify(u.blocked,true);return}
  if(!u.newer){info?.("У вас остання версія "+u.current);notify("У вас остання версія "+u.current);return}
  if(!window.DeckyBackend?.call)throw Error("Ця версія Decky не підтримує встановлення з плагіна")
  info?.("Доступна версія "+u.latest)
- await window.DeckyBackend.call("utilities/install_plugin",u.url,"OldGames",u.latest,u.sha256||false,2) // 2 = InstallType.UPDATE
+ if(!u.sha256)throw Error(u.blocked||"Реліз без SHA-256 — оновлення вимкнено")
+ await window.DeckyBackend.call("utilities/install_plugin",u.url,"OldGames",u.latest,u.sha256,2) // 2 = InstallType.UPDATE
  }catch(e){const m=String(e).replace(/^Error: /,"");info?.(m);notify(m,true)}
 }
 function UpdateRow({s}){
@@ -183,7 +185,7 @@ function UpdateRow({s}){
  <DialogButton className="action" disabled={active} onClick={()=>updatePlugin(s,Info)}>Перевірити оновлення</DialogButton></Field>
 }
 async function cancelTask(t){
- if(await ask("Скасувати встановлення «"+t.title+"»?","Завантажене буде видалено.","Скасувати встановлення","Продовжити",true))await call("cancel")
+ if(await ask("Скасувати встановлення «"+t.title+"»?","Завантажене (і частковий файл MEGA) буде видалено.","Скасувати встановлення","Продовжити",true))await call("cancel")
 }
 
 // ---------- задача: одна смуга з етапами
@@ -199,10 +201,13 @@ function TaskCard({t,s,onOpen,compact,autoFocus}){
  <div className="track"><i style={{transform:`scaleX(${(t.percent||0)/100})`,background:t.error?"#ff8a73":undefined}}/></div>
  {!compact&&<ol className="stages">{t.stages.map((x,j)=><li key={x.id} className={x.state==="done"?"ok":x.state==="error"?"bad":j===i&&!t.finished?"now":""}>{x.name}</li>)}</ol>}
  <small className={t.error?"err":""}>{t.error||t.status}</small>
+ {t.paused_until>0&&!t.finished&&<small>MEGA обмежує анонімне завантаження ~5 ГБ за кілька годин. Завантажене збережено — продовжимо з того ж місця.</small>}
  {t.stage==="install"&&!t.finished&&<small>Інсталятор працює у фоні. Не вимикайте пристрій.</small>}
+ {!compact&&(t.source||t.sha256)&&<small className="ell">{[t.source&&"Джерело: "+t.source,t.sha256&&"SHA-256: "+t.sha256.slice(0,16)+"…"].filter(Boolean).join(" · ")}</small>}
  {t.finished&&t.warning&&!t.error&&<small>{t.warning}</small>}
  </div></DialogButton>
  <div className="taskBtns">
+ {t.paused_until>0&&!t.finished&&<DialogButton className="action primary" onClick={()=>call("resume_task").catch(e=>notify(e,true))}>Продовжити зараз</DialogButton>}
  {!t.finished&&<DialogButton className="action" onClick={()=>cancelTask(t).catch(e=>notify(e,true))}>Скасувати</DialogButton>}
  {t.finished&&!t.error&&g?.state==="ready"&&<DialogButton className="action primary" onClick={()=>playGame(g).catch(e=>notify(e,true))}><Icon name="play"/>Грати</DialogButton>}
  {t.error&&<DialogButton className="action" onClick={onOpen}><Icon name="retry"/>Повторити</DialogButton>}
@@ -217,7 +222,7 @@ function FilterModal({closeModal,all,init,apply,catalog}){
  const set=(o,g)=>{O(o);G(g);apply(o,g)}
  return <ModalRoot closeModal={closeModal} onCancel={closeModal}><div className="ogm">
  <h2>Фільтри</h2>
- {catalog&&<ToggleField label="Лише готові до встановлення" description="Ігри, для яких є Windows ZIP" checked={only} onChange={v=>set(v,genre)}/>}
+ {catalog&&<ToggleField label="Лише готові до встановлення" description="Ігри з файлом, який OldGames встановить сам" checked={only} onChange={v=>set(v,genre)}/>}
  <small>Жанри серед завантажених карток</small>
  <Focusable className="chips" flow-children="grid">{genres.map(x=><DialogButton key={x||"*"} className={"action"+(x===genre?" chosen":"")} onClick={()=>set(only,x)}>{x||"Усі жанри"}</DialogButton>)}</Focusable>
  <Focusable className="btns" flow-children="row"><DialogButton className="action" onClick={()=>set(false,"")}>Скинути</DialogButton><DialogButton className="action primary" onClick={()=>closeModal()}>Показати · {count}</DialogButton></Focusable>
@@ -251,12 +256,24 @@ function UninstallModal({closeModal,plan,after}){
  const groups=[]
  for(const i of plan.items){const lab=i.label==="Обкладинка Steam"?"Ярлик Steam і обкладинки":i.label==="Скрипт запуску"||i.label==="Значок ярлика"||i.label==="Маркер пошуку гри"?"Скрипт запуску і значок":i.label
  const g=groups.find(x=>x.label===lab);if(g){g.size+=i.size;g.n++}else groups.push({label:lab,size:i.size,path:i.kind==="game"?i.path:"",n:1})}
- if(!groups.some(x=>x.label==="Ярлик Steam і обкладинки")&&plan.appid)groups.push({label:"Ярлик Steam",size:0,path:"",n:1})
+ if(!groups.some(x=>x.label==="Ярлик Steam і обкладинки")&&plan.appid&&plan.steam_owned)groups.push({label:"Ярлик Steam",size:0,path:"",n:1})
+ if(plan.appid&&!plan.steam_owned)groups.push({label:"Ярлик Steam не підтверджено як ярлик OldGames — його й обкладинки не чіпатимемо",size:0,path:"",n:1})
  groups.push({label:"Записи OldGames (бібліотека, обране, колекція)",size:0,path:"",n:1})
  async function run(){
  B(true);E("")
- try{const r=await call("uninstall",plan.key,keep);await removeFromSteam(plan.appid);closeModal?.();notify("Гру видалено · звільнено "+size(r.freed)+(r.saves?" · копія збережень: "+r.saves:""));after?.()}
- catch(e){E(String(e).replace(/^Error: /,""));B(false)}
+ try{
+ let r
+ try{r=await call("uninstall",plan.key,keep,false)}
+ catch(e){
+ if(!String(e).includes("NO_SAVES"))throw e
+ if(!await ask("Збережень не знайдено","OldGames не знайшов файлів збережень цієї гри (вони можуть бути в нестандартному місці). Видалити гру без копії?","Видалити без копії","Скасувати",true)){B(false);return}
+ r=await call("uninstall",plan.key,keep,true)
+ }
+ if(r.steam_owned)await removeFromSteam(plan.appid)
+ closeModal?.()
+ notify("Гру видалено · звільнено "+size(r.freed)+(r.saves?" · копія збережень: "+r.saves:"")+(plan.appid&&!r.steam_owned?" · ярлик Steam не підтверджено як ярлик OldGames — його не чіпали":""))
+ after?.()
+ }catch(e){E(String(e).replace(/^Error: /,"").replace("NO_SAVES: ",""));B(false)}
  }
  return <ModalRoot bDestructiveWarning closeModal={()=>!busy&&closeModal()} onCancel={()=>!busy&&closeModal()}><div className="ogm">
  <h2>Видалити «{plan.title}»?</h2>
@@ -330,7 +347,13 @@ function InstalledDetail({g,r,s,go,back,refresh}){
  const after=()=>{refresh();back(true)}
  const install=async mode=>{
  try{
- const res=await call("install_game",g.key,mode)
+ let confirm=""
+ if(g.source==="local"){
+ const sha=(g.sha256_list||[""])[0]
+ if(!await ask("Запустити інсталятор з локального архіву?","Файл: "+(g.archive||"?")+" · "+size(g.archive_size||0)+" · SHA-256: "+sha+". Інсталятор виконує код у префіксі Proton з доступом до ваших файлів — запускайте лише перевірені копії.","Запустити інсталятор"))return
+ confirm=sha
+ }
+ const res=await call("install_game",g.key,mode,confirm)
  if(!res.manual){go(2);return}
  const id=await ensureShortcut(g,res)
  window.SteamClient.Apps.RunGame(((BigInt(id)<<32n)|0x2000000n).toString(),"",0,100)
@@ -358,10 +381,57 @@ function InstalledDetail({g,r,s,go,back,refresh}){
  <span className="two"><small>Файл запуску{g.candidates?.length>1?" · знайдено варіантів: "+g.candidates.length:""}</small><b>{file}</b><small>{dir||"корінь теки гри"}</small></span></DialogButton>
  </>}
  {g.state!=="broken"&&<LaunchParams g={g} s={s}/>}
- <small>Фікси (PCGamingWiki): скоро</small>
+ {g.state!=="broken"&&<FixesBlock g={g} s={s} refresh={refresh}/>}
  <DialogButton className="action" onClick={()=>ext(gamePage(g.key))}><Icon name="ext"/>Сторінка гри</DialogButton>
  <DialogButton className="action" onClick={()=>startUninstall(g,after).catch(e=>notify(e,true))}><span style={{color:"#ff8a73",display:"flex"}}><Icon name="trash"/></span>Видалити гру…</DialogButton>
  </Focusable>
+}
+const YES={true:"так",false:"ні",hackable:"з модом",limited:"обмежено","always on":"завжди",unknown:"невідомо","n/a":"—"}
+const yes=v=>YES[(v||"").toLowerCase()]||v||"—"
+function Pcgw({k}){
+ const [d,D]=useState(null),[err,E]=useState("")
+ useEffect(()=>{let ok=true;call("pcgw_info",k).then(x=>ok&&D(x)).catch(e=>ok&&E(String(e).replace(/^Error: /,"")));return ()=>{ok=false}},[k])
+ if(err)return <small className="err">{err}</small>
+ if(!d)return <small>PCGamingWiki: завантажую…</small>
+ if(!d.found)return <small>На PCGamingWiki сторінку гри не знайдено.</small>
+ const a=d.api,v=d.video
+ const api=[a.direct3d&&"Direct3D "+a.direct3d,a.directdraw&&"DirectDraw "+a.directdraw,a.opengl&&"OpenGL "+a.opengl,a.glide&&"Glide "+a.glide,a.win64==="true"?"64-біт":a.win32==="true"?"32-біт":""].filter(Boolean).join(" · ")
+ return <>
+ {api&&<small>API: {api}</small>}
+ <small>Широкий екран: {yes(v["widescreen resolution"])} · Ультраширокий: {yes(v.ultrawidescreen)}</small>
+ <small>60 FPS: {yes(v["60 fps"])} · 120+ FPS: {yes(v["120 fps"])}{d.fps_notes?" — "+d.fps_notes:""}</small>
+ <DialogButton className="action" onClick={()=>ext(d.url)}><Icon name="ext"/><span className="label">Сторінка PCGamingWiki</span></DialogButton>
+ <small>{d.attribution}</small>
+ </>
+}
+function FixesBlock({g,s,refresh}){
+ const [d,D]=useState(null),[busy,B]=useState("")
+ const load=()=>call("fixes",g.key).then(D).catch(e=>notify(e,true))
+ useEffect(()=>{load()},[g.key,JSON.stringify(g.fixes||{})])
+ const act=async(fn,id,msg)=>{B(id);try{await fn();notify(msg);await load();refresh()}catch(e){notify(e,true);await load()}finally{B("")}}
+ const apply=f=>act(()=>call("apply_fix",g.key,f.id),f.id,"Фікс застосовано: "+f.name)
+ const revert=async f=>{if(await ask("Скасувати фікс «"+f.name+"»?","Файли й налаштування буде повернено з резервної копії.","Скасувати фікс","Залишити"))act(()=>call("revert_fix",g.key,f.id),f.id,"Фікс скасовано: "+f.name)}
+ return <>
+ <h3>Фікси</h3>
+ {!d?<small>Завантажую…</small>:<>
+ {d.applied.map(f=><DialogButton key={f.id} className="action" disabled={busy===f.id} onClick={()=>f.status==="failed"?apply(f):revert(f)} onOKActionDescription={f.status==="failed"?"Повторити":"Скасувати фікс"}>
+ <span className="two"><b>{(f.status==="failed"?"! ":"✓ ")+f.name}</b>
+ <small className={f.status==="failed"?"err":""}>{f.status==="failed"?"Не вдалося: "+(f.error||"")+" · A — повторити":(f.auto?"Застосовано автоматично":"Застосовано")+(f.ts?" "+new Date(f.ts*1000).toLocaleDateString("uk-UA"):"")+" · A — скасувати фікс"}</small>
+ {f.note&&f.status!=="failed"&&<small>{f.note}</small>}</span></DialogButton>)}
+ {d.available.map(f=><DialogButton key={f.id} className="action" disabled={busy===f.id||!d.ready} onClick={()=>apply(f)} onOKActionDescription="Застосувати">
+ <span className="two"><b>○ {f.name}</b><small>{f.desc}</small>{f.license&&<small>Ліцензія: {f.license}</small>}<small>{busy===f.id?"Застосовую…":d.ready?"A — застосувати":"Спершу встановіть гру"}</small></span></DialogButton>)}
+ {d.info.map(i=><DialogButton key={i.url} className="action" onClick={()=>ext(i.url)}><span className="two"><b>↗ {i.name}</b>{i.desc&&<small>{i.desc}</small>}</span></DialogButton>)}
+ {!d.applied.length&&!d.available.length&&!d.info.length&&<small>У базі OldGames фіксів для цієї гри немає.</small>}
+ </>}
+ <h3>Довідка PCGamingWiki</h3>
+ <Pcgw k={g.key}/>
+ </>
+}
+async function installerWarning(s){
+ if(s.installer_ack)return true
+ if(!await ask("Перше встановлення","Старі ігри часто постачаються з інсталяторами (Inno Setup, NSIS…). OldGames запускає їх у префіксі Proton — це виконання коду з архіву, який має доступ до ваших файлів. Встановлюйте лише копії з джерел, яким довіряєте.","Зрозуміло, продовжити"))return false
+ await call("ack_installer").catch(()=>{})
+ return true
 }
 function CatalogDetail({detail,s,go,refresh}){
  const win=detail.win||[],t=s.task&&!s.task.finished?s.task:null
@@ -371,10 +441,13 @@ function CatalogDetail({detail,s,go,refresh}){
  useEffect(()=>{if(!win.some(w=>w[0]===uid))Uid(win[0]?.[0]||"")},[detail.key,win.map(w=>w[0]).join(",")])
  useEffect(()=>{let ok=true;M(null);if(uid)call("mirrors",uid).then(x=>ok&&M(x)).catch(()=>ok&&M([]));return ()=>{ok=false}},[uid])
  const dest=places.find(x=>x.data===disk)
- const install=(file,preferred=src)=>{
+ const install=async(file,preferred=src)=>{
  if(!dest){notify("Виберіть доступний носій",true);return}
+ if(!await installerWarning(s))return
  call("install",detail.key,file?"":uid,file||"",preferred,dest.data).then(()=>{refresh();go(2)}).catch(e=>notify(e,true))
  }
+ const cur=win.find(w=>w[0]===uid)
+ const megaBig=cur&&cur[3]>(detail.mega_big||4.5*1024**3)&&(src===""||src==="MEGA")&&(mirrors||[]).some(([n])=>n==="MEGA")
  const importZip=async()=>{try{const data=await call("local_archives",detail.key);showModal(<ImportModal detail={detail} data={data} install={f=>install(f,"")}/>)}catch(e){notify(e,true)}}
  const srcs=[{data:"",label:"Авто"},...(mirrors||[]).map(([name])=>({data:name,label:name+(name==="MEGA"&&!s.mega?" (лише браузер)":""),disabled:name==="MEGA"&&!s.mega}))]
  const url=(mirrors||[]).find(([n])=>n===src)?.[1]
@@ -385,18 +458,20 @@ function CatalogDetail({detail,s,go,refresh}){
  {t.key!==detail.key&&<small>Зараз встановлюється «{t.title}». Нове завантаження — після завершення.</small>}
  </>:win.length?<>
  <DialogButton className="action primary" autoFocus onClick={()=>install("")}><Icon name="down"/>Завантажити й встановити</DialogButton>
- {win.length>1&&<Picker label="Файл" value={uid} options={win.map(([id,x])=>({data:id,label:x}))} onChange={Uid}/>}
+ {win.length>1&&<Picker label="Файл" value={uid} options={win.map(([id,x,sz])=>({data:id,label:x+(sz?" · "+sz:"")}))} onChange={Uid}/>}
  <Picker label="Куди встановити" value={disk} options={places.map(x=>({data:x.data,label:x.label}))} onChange={Disk}/>
  {dest?.free<5*1024**3&&<small className="err">Мало місця: потрібен простір для архіву, гри та Proton.</small>}
  <Picker label="Джерело" value={src} options={srcs} onChange={Src}/>
- {win.length===1&&<small>{win[0][1]}</small>}
+ {win.length===1&&<small>{win[0][1]}{win[0][2]?" · "+win[0][2]:""}</small>}
+ {megaBig&&<small className="err">Файл більший за 4,5 ГБ: MEGA обмежує анонімне завантаження ~5 ГБ за кілька годин — скачування може йти в кілька заходів (OldGames продовжить сам).</small>}
  </>:<>
  <DialogButton className="action primary" autoFocus onClick={()=>ext(gamePage(detail.key))}><Icon name="ext"/>Відкрити в браузері</DialogButton>
- <small>Windows ZIP для цієї гри немає — доступне завантаження через браузер.</small>
+ <small>Файлу, який OldGames може встановити сам, немає — доступне завантаження через браузер.</small>
  </>}
  <DialogButton className="action" onClick={()=>ext(gamePage(detail.key))}><Icon name="ext"/>Сторінка гри</DialogButton>
  {url&&<DialogButton className="action" onClick={()=>ext(url)}><Icon name="ext"/>{src} у браузері</DialogButton>}
  {(detail.other||[]).map(([id,x])=><DialogButton key={id} className="action" onClick={()=>ext("https://oldgamesdownload.com/file/"+id+"/")}><Icon name="ext"/><span className="label">{x}</span></DialogButton>)}
+ {(detail.docs||[]).map(([url,x])=><DialogButton key={url} className="action" onClick={()=>ext(url)}><Icon name="ext"/><span className="label">{x}</span></DialogButton>)}
  {!t&&<DialogButton className="action" onClick={importZip}>Імпорт з файлу…</DialogButton>}
  <small>Встановлюйте лише дозволені копії з джерел, яким довіряєте.</small>
  </Focusable>
@@ -635,9 +710,20 @@ function makeArt(images,name,type){
  }
  return c.toDataURL("image/png").split(",")[1]
 }
+// AppID з бібліотеки використовуємо лише якщо це справді ярлик OldGames (тип «не зі Steam» і shortcuts.vdf не заперечує)
+function foreignAppid(g,info,id){
+ const o=window.appStore?.GetAppOverviewByAppID?.(id)
+ if(!o||o.app_type!==1073741824)return true
+ return info.owned===false&&o.display_name!==clean(g.title)
+}
 async function ensureShortcut(g,info){
  let id=info.appid
  const apps=window.SteamClient.Apps
+ if(id&&foreignAppid(g,info,id)){
+ console.warn("OldGames: AppID",id,"не є ярликом OldGames цієї гри — створюю новий ярлик")
+ await call("shortcut_reset",g.key)
+ id=0
+ }
  if(!id){
  id=await apps.AddShortcut(clean(g.title),info.path,info.dir,"")
  if(!id)throw Error("Steam не створив ярлик")
@@ -683,10 +769,11 @@ async function syncOnce(){
  if(g.appid&&g.artwork===g.appid&&g.artRevision===ART_REVISION)continue
  if(!g.appid&&g.state!=="ready")continue
  try{
- if(!g.appid){
+ // завжди через ensureShortcut: оформлення лише для підтвердженого ярлика OldGames
  const info=await call("shortcut_info",g.key)
+ const prev=g.appid
  g.appid=await ensureShortcut(g,info)
- }
+ if(prev!==g.appid)g.artwork=0
  const apps=window.SteamClient.Apps
  apps.SetShortcutName(g.appid,clean(g.title))
  const links=await call("art",g.key)
